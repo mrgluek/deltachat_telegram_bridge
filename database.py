@@ -213,6 +213,15 @@ def init_db():
                     created_at INTEGER DEFAULT (strftime(\'%s\',\'now\'))
                 )
             ''')
+            # Delta Chat senders (bots) whose messages are not relayed to Telegram (by key fingerprint)
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS dc_filtered_bots (
+                    fingerprint TEXT PRIMARY KEY,
+                    email TEXT DEFAULT '',
+                    name TEXT DEFAULT '',
+                    created_at INTEGER DEFAULT (strftime(\'%s\',\'now\'))
+                )
+            ''')
             # Migration: sub-admin display name; channel creator key
             try:
                 col_names = [c[1] for c in cursor.execute("PRAGMA table_info(dc_subadmins)").fetchall()]
@@ -1384,6 +1393,68 @@ def is_dc_subadmin_fp(fingerprints) -> str | None:
                 if cursor.fetchone():
                     return fp
             return None
+        finally:
+            conn.close()
+
+def add_filtered_bot(fingerprint: str, email: str = "", name: str = "") -> bool:
+    """Do not relay messages of this key to Telegram. False if the fingerprint is invalid or already listed."""
+    fp = _norm_fp(fingerprint)
+    if not is_valid_dc_fingerprint(fp):
+        return False
+    with _lock:
+        conn = _connect()
+        try:
+            conn.cursor().execute("INSERT INTO dc_filtered_bots (fingerprint, email, name) VALUES (?, ?, ?)", (fp, (email or "").strip().lower(), (name or "").strip()))
+            conn.commit()
+            return True
+        except sqlite3.IntegrityError:
+            return False
+        finally:
+            conn.close()
+
+def remove_filtered_bot(ident: str) -> int:
+    """Remove filtered keys by e-mail, exact name (any case) or the end (8+ hex digits) of a fingerprint. Returns the number removed."""
+    ident = (ident or "").strip()
+    low = ident.lower()
+    suffix = _norm_fp(ident)
+    if not ident:
+        return 0
+    with _lock:
+        conn = _connect()
+        try:
+            cursor = conn.cursor()
+            cursor.execute("DELETE FROM dc_filtered_bots WHERE (email != '' AND email = ?) OR (name != '' AND lower(name) = ?)", (low, low))
+            n = cursor.rowcount
+            if n == 0 and re.fullmatch(r"[0-9A-F]{8,64}", suffix):
+                cursor.execute("DELETE FROM dc_filtered_bots WHERE fingerprint LIKE ?", ("%" + suffix,))
+                n = cursor.rowcount
+            conn.commit()
+            return n
+        finally:
+            conn.close()
+
+def get_filtered_bots() -> list[tuple[str, str, str]]:
+    """Return (email, fingerprint, name) triples of all filtered keys."""
+    with _lock:
+        conn = _connect()
+        try:
+            cursor = conn.cursor()
+            cursor.execute("SELECT COALESCE(email, ''), fingerprint, COALESCE(name, '') FROM dc_filtered_bots ORDER BY created_at, fingerprint")
+            return [(r[0], r[1], r[2]) for r in cursor.fetchall()]
+        finally:
+            conn.close()
+
+def update_filtered_bot_info(fingerprint: str, email: str, name: str) -> None:
+    """Remember the latest address and display name a filtered key was seen with."""
+    email = (email or "").strip().lower()
+    name = (name or "").strip()
+    with _lock:
+        conn = _connect()
+        try:
+            conn.cursor().execute(
+                "UPDATE dc_filtered_bots SET email = CASE WHEN ? != '' THEN ? ELSE email END, name = CASE WHEN ? != '' THEN ? ELSE name END WHERE fingerprint = ?",
+                (email, email, name, name, _norm_fp(fingerprint)))
+            conn.commit()
         finally:
             conn.close()
 

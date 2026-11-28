@@ -1542,6 +1542,8 @@ def get_dc_help_text(bot, accid, sender_email, from_id):
             f"/filters — List active message filters\n"
             f"/filteradd <phrase> — Add word or phrase filter\n"
             f"/filterdel <id or phrase> — Remove a filter\n"
+            f"/filterbot <name, e-mail or fingerprint> (or a contact card with this caption) — Do not relay a bot's messages to Telegram\n"
+            f"/filterbotdel <name, e-mail or fingerprint end> — Relay it again\n"
             f"\n**Bridge Management (Owner only):**\n"
             f"/bridge <tg_group_id> — Link DC group to a Telegram group\n"
             f"/unbridge — Remove the bridge from the group\n"

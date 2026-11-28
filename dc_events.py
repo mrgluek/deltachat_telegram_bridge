@@ -40,7 +40,7 @@ from formatting import TelegramRichPost, get_dc_help_text, _truncate, _format_te
 from caching import _get_content_hash
 from media import _extract_telethon_rich_message, _with_rich_post_inputs
 from dc_helpers import async_update_channels_dc, _get_tg_chat_desc
-from security import _wait_for_global_dc_rate_limit, _is_rate_limited, DC_FALLBACK_PATTERN, _consume_bot_initiated_delete, _is_deletion_rate_limited, DELETE_SYNC_MAX, DELETE_SYNC_WINDOW
+from security import filtered_sender_fp, _wait_for_global_dc_rate_limit, _is_rate_limited, DC_FALLBACK_PATTERN, _consume_bot_initiated_delete, _is_deletion_rate_limited, DELETE_SYNC_MAX, DELETE_SYNC_WINDOW
 from relay import async_relay_to_tg, _delete_tg_message
 
 logger = logging.getLogger("tg_dc_bridge")
@@ -525,6 +525,13 @@ def handle_dc_message(bot, accid, event):
     if not tg_chats or not _bot_module.tg_app:
         return
 
+    # Senders the owner chose not to relay (/filterbot), recognised by key fingerprint
+    filtered_fp = filtered_sender_fp(bot, accid, from_id)
+    if filtered_fp:
+        logger.info(f"DC→TG: not relaying msg {msg.id} in DC chat {dc_chat_id}: sender key …{filtered_fp[-8:]} is in the bot filter list")
+        database.pop_pending_download(msg.id)
+        return
+
     # Rate limit check
     if _is_rate_limited(dc_chat_id):
         return
@@ -646,6 +653,8 @@ def handle_pre_message(bot, accid, msg_id: int) -> bool:
     if (msg.text or "").strip().startswith('/'):
         return True  # commands are neither relayed nor need their attachment
     if database.get_tg_chats(msg.chat_id):
+        if filtered_sender_fp(bot, accid, msg.from_id):
+            return  # a filtered sender (/filterbot): do not even fetch the attachment
         request_attachment_download(bot, accid, msg_id, msg.chat_id)
     else:
         handle_dc_message(bot, accid, _PreMessageEvent(msg))

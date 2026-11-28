@@ -58,7 +58,7 @@ from userbot import sync_userbot_channels, run_channel_catchup, _channel_workers
 
 logger = logging.getLogger("tg_dc_bridge")
 
-VERSION = "2.38.1"
+VERSION = "2.39.0"
 # Attachments over 64 KB are only downloaded for bridged groups (see dc_events)
 DOWNLOAD_LIMIT = 65536
 dc_cli = BotCli("tgbridge")
@@ -584,16 +584,136 @@ def dc_filters_command(bot, accid, event):
         return
 
     filters = database.get_all_filters()
-    if not filters:
-        _bot_module._dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="📋 **Message Filters**\nNo message filters configured.\n\nTo add a filter:\n`/filteradd <word or phrase>`"))
+    bots = database.get_filtered_bots()
+    if not filters and not bots:
+        _bot_module._dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="📋 **Message Filters**\nNo message or bot filters configured.\n\nTo add a filter:\n`/filteradd <word or phrase>`\n`/filterbot <name, e-mail or fingerprint>` (or send a contact card with the caption /filterbot)"))
         return
 
-    lines = [f"📋 **Message Filters ({len(filters)})**:"]
-    for f in filters:
-        lines.append(f"{f['id']}. `{f['pattern']}`")
-    lines.append("\nTo add: `/filteradd <word or phrase>`")
-    lines.append("To remove: `/filterdel <number or phrase>`")
+    lines = []
+    if filters:
+        lines.append(f"📋 **Message Filters ({len(filters)})**:")
+        for f in filters:
+            lines.append(f"{f['id']}. `{f['pattern']}`")
+        lines.append("\nTo add: `/filteradd <word or phrase>`")
+        lines.append("To remove: `/filterdel <number or phrase>`")
+    if bots:
+        if lines:
+            lines.append("")
+        lines.append(f"🤖 **Filtered bots ({len(bots)})** (messages are not relayed to Telegram):")
+        lines.extend(_format_filtered_bot_line(email, fp, name) for email, fp, name in bots)
+        lines.append("\nTo add: `/filterbot <name, e-mail or fingerprint>`")
+        lines.append("To remove: `/filterbotdel <name, e-mail or the end of the fingerprint>`")
+    else:
+        lines.append("\nTo filter a bot: `/filterbot <name, e-mail or fingerprint>`")
     _bot_module._dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="\n".join(lines)))
+
+
+def _format_filtered_bot_line(email: str, fp: str, name: str) -> str:
+    label = name or email or "unknown (not seen yet)"
+    addr = f" ({email})" if name and email else ""
+    return f"• {label} …{fp[-8:]}{addr}"
+
+
+def _dc_contacts_by_name(bot, accid, query: str):
+    """Key contacts whose name or address matches `query`: a list of (address, display name, [fingerprints]).
+    An exact (case-insensitive) name or address match wins over a partial one."""
+    import bot as _bot_module
+    try:
+        ids = bot.rpc.get_contact_ids(accid, 0, query) or []
+    except Exception as e:
+        logger.debug(f"Could not list contacts for {query!r}: {e}")
+        return []
+    found = []
+    for cid in ids[:50]:
+        try:
+            c = bot.rpc.get_contact(accid, cid)
+            get_val = c.get if isinstance(c, dict) else (lambda k, d=None, _c=c: getattr(_c, k, d))
+            if not get_val("is_key_contact", False):
+                continue
+            fps = []
+            for fp in (_bot_module._get_contact_fingerprint(bot, accid, cid, c) or "").split(","):
+                fp = database._norm_fp(fp)
+                if fp and fp not in fps:
+                    fps.append(fp)
+            if fps:
+                found.append(((get_val("address") or "").strip().lower(), (get_val("display_name") or "").strip(), fps))
+        except Exception:
+            continue
+    q = query.strip().lower()
+    exact = [f for f in found if f[0] == q or f[1].lower() == q]
+    return exact or found
+
+
+@dc_cli.on(events.NewMessage(command="/filterbot"))
+def dc_filterbot_command(bot, accid, event):
+    """Stop relaying a bot's (or any contact's) messages to Telegram, by key fingerprint. Admin only."""
+    import bot as _bot_module
+    msg = event.msg
+    chat_id = msg.chat_id
+    send = lambda text: _bot_module._dc_send_msg_with_stats(bot, accid, chat_id, MsgData(text=text))
+    if not _bot_module._is_dc_admin(bot, accid, msg.from_id):
+        send("❌ Only the bot administrator can manage filters.")
+        return
+    usage = ("Usage: /filterbot <name, e-mail or fingerprint>\n\n"
+             "Or send the bot's contact card with the caption /filterbot. "
+             "The bot's messages are then not relayed to Telegram; the key fingerprint is saved, so a change of name or address does not matter. "
+             "With a name or e-mail the bot must be known to this account (a member of a group it is in). See /filters.")
+    vcard_path = getattr(msg, "file", None)
+    payload = (event.payload or "").strip()
+    if vcard_path and str(vcard_path).lower().endswith(".vcf"):
+        email, fps, name, err = _dc_vcard_key_fingerprints(bot, accid, str(vcard_path), cmd="/filterbot")
+        if err:
+            send(err)
+            return
+        targets = [(email, name, fps)]
+    elif not payload:
+        send(usage)
+        return
+    elif database.is_valid_dc_fingerprint(payload):
+        targets = [("", "", [database._norm_fp(payload)])]
+    elif "@" in payload and " " not in payload:
+        fps, name = _dc_contact_key_fingerprints(bot, accid, payload.lower())
+        targets = [(payload.lower(), name, fps)] if fps else []
+    else:
+        targets = _dc_contacts_by_name(bot, accid, payload)
+    if not targets:
+        send(f"❌ No known key for {payload or 'that contact'}. Use the fingerprint, send the contact card with the caption /filterbot, or check the name.")
+        return
+    if len(targets) > 1:
+        lines = [f"❌ {len(targets)} contacts match {payload!r}. Repeat with an e-mail or a fingerprint:\n"]
+        for email, name, fps in targets[:5]:
+            lines.append(f"• {name or email} ({email}) …{fps[0][-8:]}")
+        send("\n".join(lines))
+        return
+    email, name, fps = targets[0]
+    added = [fp for fp in fps if database.add_filtered_bot(fp, email, name)]
+    shown = name or email or f"…{fps[0][-8:]}"
+    if added:
+        security._reload_bot_filter_cache()
+        send(f"✅ Messages of {shown} (…{added[0][-8:]}) are no longer relayed to Telegram. See /filters.")
+    else:
+        send(f"⚠️ {shown} is already filtered, or its key is invalid.")
+
+
+@dc_cli.on(events.NewMessage(command="/filterbotdel"))
+def dc_filterbotdel_command(bot, accid, event):
+    """Relay a filtered bot's messages to Telegram again. Admin only."""
+    import bot as _bot_module
+    msg = event.msg
+    chat_id = msg.chat_id
+    send = lambda text: _bot_module._dc_send_msg_with_stats(bot, accid, chat_id, MsgData(text=text))
+    if not _bot_module._is_dc_admin(bot, accid, msg.from_id):
+        send("❌ Only the bot administrator can manage filters.")
+        return
+    ident = (event.payload or "").strip()
+    if not ident:
+        send("Usage: /filterbotdel <name, e-mail or the last 8+ characters of the fingerprint shown in /filters>")
+        return
+    if database.remove_filtered_bot(ident):
+        security._reload_bot_filter_cache()
+        send(f"✅ {ident} is no longer filtered.")
+    else:
+        send(f"❌ {ident} is not in the bot filter list. See /filters.")
 
 
 @dc_cli.on(events.NewMessage(command="/filteradd"))
@@ -777,7 +897,7 @@ def _dc_contact_key_fingerprints(bot, accid, email: str):
     return fps, name
 
 
-def _dc_vcard_key_fingerprints(bot, accid, path: str):
+def _dc_vcard_key_fingerprints(bot, accid, path: str, cmd: str = "/subadminadd"):
     """Read a contact card: returns (email, key fingerprints, display name, error text or None)."""
     import bot as _bot_module
     try:
@@ -794,7 +914,7 @@ def _dc_vcard_key_fingerprints(bot, accid, path: str):
     if "@" not in email:
         return None, [], "", "❌ The contact card has no e-mail address."
     if not get_val("key"):
-        return email, [], "", f"❌ The card of {email} has no key. Ask them to send the bot a message (e.g. /help) first, then use /subadminadd {email}."
+        return email, [], "", f"❌ The card of {email} has no key. Ask them to send the bot a message (e.g. /help) first, then use {cmd} {email}."
     try:
         ids = bot.rpc.import_vcard(accid, path) or []
     except Exception as e:

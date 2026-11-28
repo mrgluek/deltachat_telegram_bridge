@@ -393,6 +393,8 @@ The bot can bridge **Telegram channels** and **groups** to **Delta Chat broadcas
 | `/filters` | List active message filters (owner only) |
 | `/filteradd <phrase>` | Add a keyword or phrase filter (e.g. `/filteradd #реклама`) |
 | `/filterdel <target>` | Remove a filter by number or phrase (alias: `/filterremove`) |
+| `/filterbot <name, e-mail or fingerprint>` | Stop relaying a bot's Delta Chat messages to Telegram (or send its contact card with this caption) |
+| `/filterbotdel <target>` | Relay a filtered bot again (name, e-mail or the end of its fingerprint) |
 | `/userbotjoin <link>` | Join a channel/group via Userbot (no admin needed) |
 | `/groups` | List technical account's groups for easy bridging |
 | `/cleanup` | Clean up stale, duplicate & orphaned bridges (owner only) |
@@ -413,6 +415,8 @@ The bot includes unified keyword and phrase filtering for all bridged channels a
 - `/filters` — Show all active filters with their numbered IDs.
 - `/filteradd <word or phrase>` — Add a filter (e.g. `/filteradd #реклама` or `/filteradd erid=`).
 - `/filterdel <number or phrase>` — Remove a filter by its ID number from `/filters` or by exact text (alias `/filterremove`).
+- `/filterbot <name, e-mail or fingerprint>` — Do not relay the Delta Chat messages of a bot (for example a link-preview bot whose cards Telegram already shows itself) to Telegram. Or send the bot's contact card with the caption `/filterbot`. The bot is recognised by its **key fingerprint**, which is looked up and saved, so a change of name or address does not matter. A name or e-mail must belong to a contact the bridge account knows (it shares a group with the bot); a fingerprint always works. `/filters` lists the filtered bots next to the word filters. Delta Chat only, owner only.
+- `/filterbotdel <name, e-mail or fingerprint end>` — Relay that bot again.
 
 ## Delta Chat User Commands
 

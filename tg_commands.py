@@ -1152,6 +1152,14 @@ async def tg_filters_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
         return
 
     filters = database.get_all_filters()
+    bots = database.get_filtered_bots()
+    if not filters and bots:
+        lines = [f"🤖 <b>Filtered Delta Chat bots ({len(bots)})</b> (not relayed to Telegram):"]
+        for email, fp, name in bots:
+            lines.append(f"• {html.escape(name or email or 'unknown')} …{fp[-8:]}")
+        lines.append("\nManage them in Delta Chat: /filterbot, /filterbotdel")
+        await update.effective_message.reply_text("\n".join(lines), parse_mode='HTML')
+        return
     if not filters:
         await update.effective_message.reply_text(
             "📋 <b>Message Filters</b>\nNo message filters configured.\n\nTo add a filter:\n<code>/filteradd &lt;word or phrase&gt;</code>",
@@ -1164,6 +1172,11 @@ async def tg_filters_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
         lines.append(f"{f['id']}. <code>{html.escape(f['pattern'])}</code>")
     lines.append("\nTo add: <code>/filteradd &lt;word or phrase&gt;</code>")
     lines.append("To remove: <code>/filterdel &lt;number or phrase&gt;</code>")
+    if bots:
+        lines.append(f"\n🤖 <b>Filtered Delta Chat bots ({len(bots)})</b> (not relayed to Telegram):")
+        for email, fp, name in bots:
+            lines.append(f"• {html.escape(name or email or 'unknown')} …{fp[-8:]}")
+        lines.append("Manage them in Delta Chat: /filterbot, /filterbotdel")
     await update.effective_message.reply_text("\n".join(lines), parse_mode='HTML')
 
 

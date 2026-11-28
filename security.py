@@ -16,6 +16,7 @@ from collections import defaultdict
 from typing import Optional
 
 import database
+import dc_fingerprint
 from telegram.error import NetworkError, TimedOut
 
 logger = logging.getLogger("tg_dc_bridge")
@@ -68,6 +69,56 @@ def is_text_filtered(text: str | None) -> tuple[bool, str | None]:
     if m:
         return True, m.group(0).lower()
     return False, None
+
+
+# Senders (by key fingerprint) whose Delta Chat messages are not relayed to Telegram.
+_filtered_bot_fps: frozenset = frozenset()
+
+# (accid, contact id) -> (fingerprint or None, time read): one encryption-info lookup per
+# sender per few minutes instead of one per message.
+_sender_fp_cache: dict = {}
+_SENDER_FP_TTL = 600
+_SENDER_NOKEY_TTL = 60
+_sender_fp_lock = threading.Lock()
+
+
+def _reload_bot_filter_cache():
+    """Reload the filtered sender keys into memory."""
+    global _filtered_bot_fps
+    try:
+        _filtered_bot_fps = frozenset(fp for _e, fp, _n in database.get_filtered_bots())
+    except Exception as e:
+        logger.error(f"Failed to reload bot filter cache: {e}")
+    with _sender_fp_lock:
+        _sender_fp_cache.clear()
+
+
+def filtered_sender_fp(bot, accid, from_id) -> str | None:
+    """The fingerprint if the sender's key is in the filtered list, else None.
+
+    Costs nothing while the list is empty; otherwise one RPC per sender per cache period."""
+    fps = _filtered_bot_fps
+    if not fps or not from_id or from_id <= 9:
+        return None
+    key = (accid, from_id)
+    now = time.time()
+    with _sender_fp_lock:
+        hit = _sender_fp_cache.get(key)
+    if hit and now - hit[1] < (_SENDER_FP_TTL if hit[0] else _SENDER_NOKEY_TTL):
+        fp = hit[0]
+    else:
+        fp = dc_fingerprint.get_contact_fingerprint(bot.rpc, accid, from_id)
+        with _sender_fp_lock:
+            if len(_sender_fp_cache) > 5000:
+                _sender_fp_cache.clear()
+            _sender_fp_cache[key] = (fp, now)
+        if fp and fp in fps:
+            try:
+                c = bot.rpc.get_contact(accid, from_id)
+                database.update_filtered_bot_info(fp, getattr(c, "address", "") or "", getattr(c, "display_name", "") or "")
+            except Exception:
+                pass
+    return fp if fp and fp in fps else None
 
 
 # Outgoing Delta Chat sends are paced by a token bucket, not a sliding window.
@@ -454,3 +505,4 @@ def _is_edit_debounced(chat_id: int, msg_id: int) -> bool:
 
 
 _reload_filter_cache()
+_reload_bot_filter_cache()
