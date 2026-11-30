@@ -49,31 +49,31 @@ class TempDb(unittest.TestCase):
 
 class TestScrapedStringsAreNotPaths(TempDb):
     def test_a_file_outside_the_input_directory_is_not_read_as_an_image(self):
-        secret = os.path.join(self.temp.name, "userbot_session.session")
-        with open(secret, "wb") as f:
-            f.write(b"SQLite format 3\x00 secret auth key")
+        foreign = os.path.join(self.temp.name, "userbot_session.session")
+        with open(foreign, "wb") as f:
+            f.write(b"SQLite format 3\x00 foreign auth key")
         out = os.path.join(self.temp.name, "out.webp")
         with patch.object(bot, "_is_safe_telegram_url", return_value=False):
-            ok = asyncio.run(media._download_image_to_file(secret, out))
+            ok = asyncio.run(media._download_image_to_file(foreign, out))
         self.assertFalse(ok)
         self.assertFalse(os.path.exists(out))   # v2.39.0 copied the file to `out` and packed it into the .xdc
 
     def test_a_file_outside_the_input_directory_is_not_copied_as_a_video(self):
-        secret = os.path.join(self.temp.name, "bridge.db")
-        with open(secret, "wb") as f:
+        foreign = os.path.join(self.temp.name, "bridge.db")
+        with open(foreign, "wb") as f:
             f.write(b"x" * 100)
         out = os.path.join(self.temp.name, "v.mp4")
         with patch.object(bot, "_is_safe_telegram_url", return_value=False):
-            ok = asyncio.run(media._download_video_with_limit(secret, out, 10_000))
+            ok = asyncio.run(media._download_video_with_limit(foreign, out, 10_000))
         self.assertFalse(ok)
         self.assertFalse(os.path.exists(out))
 
     def test_download_image_url_does_not_return_a_foreign_path(self):
-        secret = os.path.join(self.temp.name, "bridge.db")
-        open(secret, "wb").write(b"x")
+        foreign = os.path.join(self.temp.name, "bridge.db")
+        open(foreign, "wb").write(b"x")
         with patch.object(bot, "_is_safe_telegram_url", return_value=False):
-            self.assertIsNone(asyncio.run(media._download_image_url(secret)))
-        self.assertTrue(os.path.exists(secret))   # and the caller does not delete it afterwards
+            self.assertIsNone(asyncio.run(media._download_image_url(foreign)))
+        self.assertTrue(os.path.exists(foreign))   # and the caller does not delete it afterwards
 
     def test_symlink_and_dotdot_into_the_input_directory_do_not_escape(self):
         os.makedirs(media.RICH_POST_INTERMEDIATE_DIR, exist_ok=True)
@@ -389,7 +389,7 @@ class TestFileModes(unittest.TestCase):
             os.makedirs(acc)
             files = [os.path.join(data, "userbot_session.session"), os.path.join(data, "bridge.db"), os.path.join(acc, "dc.db")]
             for f in files:
-                open(f, "w").write("secret")
+                open(f, "w").write("data")
                 os.chmod(f, 0o644)
             os.chmod(data, 0o755)
             os.chmod(acc, 0o755)
