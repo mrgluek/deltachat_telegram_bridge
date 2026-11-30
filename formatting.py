@@ -23,6 +23,10 @@ import database
 
 logger = logging.getLogger("tg_dc_bridge")
 
+# A rich post fetched on request (link preview) or relayed from a channel downloads at most this
+# many images and videos: 20 images + 3 videos of at most 20 MB is a hard ceiling per post.
+TG_RICH_MAX_IMAGES = 20
+TG_RICH_MAX_VIDEOS = 3
 TG_WEBXDC_VIDEO_MAX_BYTES = 20 * 1024 * 1024   # 20 MB, matches MAX_SINGLE_VIDEO_BYTES in _package_tg_post_webxdc
 
 
@@ -1330,7 +1334,7 @@ async def _process_page_blocks(
             photo_id = getattr(b, 'photo_id', None)
             photo_obj = photos_map.get(photo_id)
             p_path = None
-            if photo_obj and userbot_client:
+            if photo_obj and userbot_client and len(image_urls) < TG_RICH_MAX_IMAGES:
                 try:
                     with tempfile.NamedTemporaryFile(suffix='.jpg', delete=False, dir=intermediate_dir) as tmp:
                         p_tmp = tmp.name
@@ -1374,7 +1378,7 @@ async def _process_page_blocks(
                 if type(item).__name__ == 'PageBlockPhoto':
                     p_id = getattr(item, 'photo_id', None)
                     p_obj = photos_map.get(p_id)
-                    if p_obj and userbot_client:
+                    if p_obj and userbot_client and len(image_urls) < TG_RICH_MAX_IMAGES:
                         try:
                             with tempfile.NamedTemporaryFile(suffix='.jpg', delete=False, dir=intermediate_dir) as tmp:
                                 p_tmp = tmp.name
@@ -1408,7 +1412,7 @@ async def _process_page_blocks(
             doc_obj = docs_map.get(video_id)
             v_path = None
             is_playable = False
-            if doc_obj and userbot_client:
+            if doc_obj and userbot_client and len(videos) < TG_RICH_MAX_VIDEOS:
                 doc_size = getattr(doc_obj, 'size', 0) or 0
                 if 0 < doc_size <= TG_WEBXDC_VIDEO_MAX_BYTES:
                     try:

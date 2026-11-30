@@ -1,0 +1,678 @@
+"""Load gate for the 2.40.0 audit fixes: each test drives a timer or handler path at production
+scale or larger (200+ channels, 10,000+ message_map rows, 1,000 requests) and asserts a bound on
+Telegram requests, RPC calls or database queries, not only the output. The same harness was run
+against v2.39.0 to confirm that the tests fail on the old code (numbers in CHANGELOG.md)."""
+import asyncio
+import collections
+import os
+import sqlite3
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import bot
+import caching
+import database
+import dc_commands
+import dc_events
+import dc_helpers
+import security
+import userbot
+
+N_CHANNELS = 250
+N_MESSAGES = 12000
+
+
+def reset(module, *names):
+    """Empty a module-level cache if this version of the code has it (the tests also run against
+    v2.39.0, which lacks the new ones, to show that they fail there)."""
+    for name in names:
+        obj = getattr(module, name, None)
+        if hasattr(obj, "clear"):
+            obj.clear()
+
+
+class cpu:
+    """CPU seconds (this process) spent inside the with block; printed in the load numbers."""
+
+    def __enter__(self):
+        self.t = time.process_time()
+        return self
+
+    def __exit__(self, *a):
+        self.ms = (time.process_time() - self.t) * 1000
+
+
+class TempDb(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.orig_db = database.DB_PATH
+        database.close_db()
+        database.DB_PATH = os.path.join(self.temp.name, "load.db")
+        database.init_db()
+
+    def tearDown(self):
+        database.close_db()
+        database.DB_PATH = self.orig_db
+        self.temp.cleanup()
+
+    def fill_channels(self, n=N_CHANNELS, with_username=True):
+        ids = []
+        for i in range(n):
+            cid = database.add_channel_by_id(-1001000000000 - i, 5000 + i, f"https://i.delta.chat/#x{i}",
+                                             username=f"chan{i}" if with_username else None)
+            ids.append(cid)
+        return ids
+
+    def fill_message_map(self, n=N_MESSAGES, channels=N_CHANNELS):
+        conn = database._connect()
+        conn.executemany(
+            "INSERT OR IGNORE INTO message_map (dc_msg_id, dc_chat_id, tg_msg_id, tg_chat_id, created_at) VALUES (?,?,?,?,0)",
+            [(i, 5000 + i % channels, i, -1001000000000 - i % channels) for i in range(n)])
+        conn.commit()
+        conn.close()
+
+
+# --------------------------------------------------------------------------------------------
+# H3: reconcile pass
+# --------------------------------------------------------------------------------------------
+
+class Channel:
+    """Stands in for telethon.tl.types.Channel (the dialog index goes by the class name)."""
+
+    def __init__(self, id, username):
+        self.id, self.username, self.left, self.bot, self.title = id, username, False, False, f"c{id}"
+
+
+class FakeTelegram:
+    """A userbot client that counts every MTProto request the bridge would send."""
+
+    def __init__(self, channels, newest, joined=None, broken=()):
+        self.requests = collections.Counter()
+        self.channels = channels            # tg id -> username
+        self.newest = newest                # tg id -> newest message id
+        self.joined = set(channels) if joined is None else set(joined)
+        self.broken = set(broken)
+
+    def is_connected(self):
+        return True
+
+    def _entity(self, tg_id):
+        return Channel(abs(tg_id) - 1000000000000, self.channels[tg_id])
+
+    async def get_dialogs(self, limit=None):
+        pages = -(-min(len(self.joined), limit or 10**9) // 100) or 1
+        self.requests["GetDialogs"] += pages
+        out = []
+        for tg_id in sorted(self.joined):
+            ent = self._entity(tg_id)
+            out.append(SimpleNamespace(
+                id=tg_id, entity=ent, dialog=SimpleNamespace(top_message=self.newest[tg_id]),
+                message=SimpleNamespace(id=self.newest[tg_id])))
+        return out
+
+    async def get_entity(self, target):
+        self.requests["GetChannels/Resolve"] += 1
+        if isinstance(target, int) and target in self.channels and target not in self.broken:
+            return self._entity(target)
+        if isinstance(target, str) and target.lstrip("@") in self.channels.values() and not self.broken:
+            tg_id = next(k for k, v in self.channels.items() if v == target.lstrip("@"))
+            return self._entity(tg_id)
+        raise ValueError("Cannot find any entity")
+
+    async def get_messages(self, entity, limit=None, min_id=0, reverse=False, **kw):
+        self.requests["GetHistory"] += 1
+        tg_id = next(k for k, v in self.channels.items() if v == entity.username)
+        top = self.newest[tg_id]
+        if limit == 1 and not reverse:
+            return [SimpleNamespace(id=top, date=None)]
+        return [SimpleNamespace(id=i, date=None, chat_id=tg_id) for i in range(min_id + 1, top + 1)][:limit]
+
+    async def __call__(self, request):
+        self.requests["Other"] += 1
+        return SimpleNamespace()
+
+
+class _Stop(Exception):
+    pass
+
+
+def run_one_reconcile_pass(client):
+    """Run reconcile_channels_loop for exactly one pass: sleeps are skipped, the loop's pause
+    between passes (180 s) ends the run."""
+    real_sleep = asyncio.sleep
+
+    async def fake_sleep(seconds, *a, **kw):
+        if seconds == 180:
+            raise asyncio.CancelledError()
+        await real_sleep(0)
+
+    async def go():
+        with patch.object(bot, "userbot_client", client), \
+                patch.object(userbot.asyncio, "sleep", fake_sleep), \
+                patch.object(userbot, "_check_live_updates_stall", AsyncMock()), \
+                patch.object(bot, "_queue_userbot_event", AsyncMock()) as queue, \
+                patch.object(bot, "update_tg_channel_stats", AsyncMock()) as stats:
+            try:
+                await userbot.reconcile_channels_loop()
+            except asyncio.CancelledError:
+                pass
+            return queue, stats
+
+    return asyncio.run(go())
+
+
+class TestReconcilePassScale(TempDb):
+    def setUp(self):
+        super().setUp()
+        reset(userbot, "_reconcile_backoff", "_stats_refreshed_at")
+        caching._last_msg_id_cache.clear()
+        self.ids = self.fill_channels()
+        self.tg_ids = [-1001000000000 - i for i in range(N_CHANNELS)]
+        self.names = {tg: f"chan{i}" for i, tg in enumerate(self.tg_ids)}
+        for tg in self.tg_ids:
+            caching._update_cached_last_msg_id(tg, 100)
+
+    def test_pass_over_250_channels_with_5_new_posts_costs_few_requests(self):
+        newest = {tg: 100 for tg in self.tg_ids}
+        for tg in self.tg_ids[:5]:
+            newest[tg] = 103
+        client = FakeTelegram(self.names, newest)
+        with cpu() as c:
+            queue, _stats = run_one_reconcile_pass(client)
+        total = sum(client.requests.values())
+        print(f"\n[H3] 250 channels, 5 with new posts: {total} MTProto requests {dict(client.requests)}, {c.ms:.0f} ms CPU")
+        # 3 dialog pages (250 dialogs) + 1 history fetch for each of the 5 channels with new posts
+        # (+ a few rolling stats refreshes, which are mocked here). v2.39.0: 2 per channel = 500.
+        self.assertLessEqual(total, 3 + 5 + 2)
+        self.assertEqual(queue.await_count, 15)   # 5 channels x 3 missed posts
+
+    def test_quiet_pass_costs_only_the_dialog_list(self):
+        client = FakeTelegram(self.names, {tg: 100 for tg in self.tg_ids})
+        with cpu() as c:
+            run_one_reconcile_pass(client)
+        total = sum(client.requests.values())
+        print(f"\n[H3] 250 quiet channels: {total} MTProto requests, {c.ms:.0f} ms CPU")
+        self.assertLessEqual(total, 3)
+
+    def test_dead_channels_back_off_instead_of_being_resolved_every_pass(self):
+        dead = set(self.tg_ids[:20])
+        client = FakeTelegram(self.names, {tg: 100 for tg in self.tg_ids}, joined=set(self.tg_ids) - dead, broken=dead)
+        run_one_reconcile_pass(client)
+        first = client.requests["GetChannels/Resolve"]
+        client.requests.clear()
+        run_one_reconcile_pass(client)   # the next pass, a few minutes later
+        second = client.requests["GetChannels/Resolve"]
+        print(f"\n[H3] 20 dead channels: lookups in pass 1 = {first}, in pass 2 = {second}")
+        self.assertGreater(first, 0)
+        self.assertEqual(second, 0)
+
+    def test_stats_refresh_is_spread_not_a_burst(self):
+        index = userbot.DialogIndex()
+        for tg in self.tg_ids:
+            index.by_id[tg] = (SimpleNamespace(), 100)
+        channels = database.get_all_channels()
+        calls = []
+
+        async def go():
+            with patch.object(bot, "update_tg_channel_stats", AsyncMock(side_effect=lambda *a: calls.append(a))), \
+                    patch.object(userbot.asyncio, "sleep", AsyncMock()):
+                return await userbot._refresh_due_channel_stats(channels, index)
+
+        done = asyncio.run(go())
+        # 250 channels, 20 passes an hour: at most 13 per pass, and every channel is due again only after an hour
+        self.assertEqual(done, len(calls))
+        self.assertLessEqual(done, -(-N_CHANNELS // 20))
+        again = asyncio.run(go())
+        self.assertLessEqual(done + again, 2 * -(-N_CHANNELS // 20))
+
+
+# --------------------------------------------------------------------------------------------
+# M5: outbox check
+# --------------------------------------------------------------------------------------------
+
+class TestOutboxCheck(unittest.TestCase):
+    def setUp(self):
+        security._core_outbox.clear()
+
+    def test_check_with_hundreds_of_pending_messages_costs_a_few_rpcs(self):
+        for i in range(300):
+            security.track_dc_outgoing(10000 + i)
+        dc = MagicMock()
+        dc.rpc.get_message.side_effect = lambda accid, mid: SimpleNamespace(state=security._DC_STATE_OUT_PENDING)
+        with patch.object(bot, "dc_bot_instance", dc):
+            for _ in range(5):   # five 2-second checks while the core's queue stays full
+                pending = security._core_outbox_pending_count()
+        calls = dc.rpc.get_message.call_count
+        print(f"\n[M5] 300 tracked messages, 5 checks: {calls} get_message RPCs ({calls // 5} per check)")
+        self.assertGreaterEqual(pending, security.CORE_OUTBOX_MAX_PENDING)
+        self.assertLessEqual(calls, 5 * 8)   # CORE_OUTBOX_MAX_PENDING per check
+
+    def test_tracking_list_is_capped(self):
+        for i in range(5000):
+            security.track_dc_outgoing(i + 1)
+        self.assertLessEqual(len(security._core_outbox), 200)
+
+    def test_finished_messages_are_dropped_and_not_asked_again(self):
+        for i in range(40):
+            security.track_dc_outgoing(100 + i)
+        states = {100 + i: (26 if i < 30 else security._DC_STATE_OUT_PENDING) for i in range(40)}
+        dc = MagicMock()
+        dc.rpc.get_message.side_effect = lambda accid, mid: SimpleNamespace(state=states[mid])
+        with patch.object(bot, "dc_bot_instance", dc):
+            self.assertEqual(security._core_outbox_pending_count(), 10)
+            first = dc.rpc.get_message.call_count
+            security._core_outbox_pending_count()
+        self.assertLessEqual(dc.rpc.get_message.call_count - first, security.CORE_OUTBOX_MAX_PENDING)
+
+
+# --------------------------------------------------------------------------------------------
+# M6: channel posts are not starved by groups
+# --------------------------------------------------------------------------------------------
+
+class TestChannelShare(unittest.TestCase):
+    def tearDown(self):
+        security._dc_send_dispatcher = None
+        security._group_streak = 0
+
+    def setUp(self):
+        security._dc_send_tokens = 0.0
+        security._dc_send_tokens_ts = time.monotonic()
+        security._dc_send_dispatcher = None
+        security._group_streak = 0
+        for q in security._dc_send_waiters.values():
+            q.clear()
+        security._core_outbox.clear()
+
+    def test_a_channel_post_goes_out_among_a_stream_of_group_messages(self):
+        order = []
+
+        async def send(tag, prio):
+            await security._wait_for_global_dc_rate_limit(prio)
+            order.append(tag)
+
+        async def scenario():
+            with patch.object(security, "GLOBAL_DC_RATE_LIMIT", 6000), patch.object(security, "_notify_owner_about_backlog", lambda: None):
+                tasks = [asyncio.create_task(send("channel", security.PRIORITY_CHANNEL))]
+                await asyncio.sleep(0)
+                tasks += [asyncio.create_task(send(f"g{i}", security.PRIORITY_GROUP)) for i in range(40)]
+                await asyncio.gather(*tasks)
+
+        asyncio.run(scenario())
+        position = order.index("channel")
+        print(f"\n[M6] 1 channel post queued first behind 40 group messages: sent as number {position + 1} of 41")
+        self.assertLessEqual(position, 4)   # one channel post in every five sends at the latest
+
+
+# --------------------------------------------------------------------------------------------
+# H1: command replies and /channels
+# --------------------------------------------------------------------------------------------
+
+class TestCommandLimits(unittest.TestCase):
+    def setUp(self):
+        security._command_hits.clear()
+
+    def test_sender_limit(self):
+        got = [security.allow_command(("a", 7)) for _ in range(20)]
+        self.assertEqual(got.count(True), security.COMMAND_RATE_MAX)
+        self.assertTrue(security.allow_command(("a", 8)))   # another sender is not affected
+
+    def test_window_expires(self):
+        with patch.object(security.time, "monotonic", return_value=1000.0):
+            for _ in range(security.COMMAND_RATE_MAX):
+                security.allow_command(("a", 7))
+            self.assertFalse(security.allow_command(("a", 7)))
+        with patch.object(security.time, "monotonic", return_value=1000.0 + security.COMMAND_RATE_WINDOW + 1):
+            self.assertTrue(security.allow_command(("a", 7)))
+
+    def test_memory_is_bounded(self):
+        for i in range(10000):
+            security.allow_command(("a", i))
+        self.assertLessEqual(len(security._command_hits), security._COMMAND_RATE_MAX_SENDERS + 1)
+
+    def test_every_command_hook_is_gated(self):
+        from deltachat2 import events
+        registered = []
+
+        class FakeCli:
+            def on(self, event):
+                def deco(func):
+                    registered.append((event, func))
+                    return func
+                return deco
+
+        cli = FakeCli()
+        dc_commands._install_command_rate_limit(cli)
+        calls = []
+
+        @cli.on(events.NewMessage(command="/help"))
+        def help_cmd(bot_, accid, ev):
+            calls.append(ev.msg.from_id)
+            return "answer"
+
+        @cli.on(events.NewMessage(is_info=False))
+        def plain(bot_, accid, ev):
+            calls.append("plain")
+
+        self.assertIs(help_cmd.__name__, "help_cmd")   # the decorated function is returned unchanged
+        gated = registered[0][1]
+        ev = SimpleNamespace(msg=SimpleNamespace(from_id=77), command="/help")
+        for _ in range(100):
+            gated(None, 1, ev)
+        self.assertEqual(len(calls), security.COMMAND_RATE_MAX)   # 100 commands from one stranger: 6 answered
+        registered[1][1](None, 1, ev)                              # non-command hooks are not gated
+        self.assertEqual(calls[-1], "plain")
+
+
+class TestReplyUsesSendLimiter(unittest.TestCase):
+    def tearDown(self):
+        # the dispatcher task of a loop that was stopped here must not stay registered for later tests
+        security._dc_send_dispatcher = None
+        for q in security._dc_send_waiters.values():
+            q.clear()
+
+    def _loop_in_thread(self):
+        loop = asyncio.new_event_loop()
+        t = threading.Thread(target=loop.run_forever, daemon=True)
+        t.start()
+        return loop, t
+
+    def test_reply_waits_for_a_send_slot(self):
+        loop, t = self._loop_in_thread()
+        waits = []
+
+        async def fake_wait(priority=security.PRIORITY_GROUP):
+            waits.append(priority)
+
+        try:
+            with patch.object(bot, "main_loop", loop), patch.object(dc_helpers, "_wait_for_global_dc_rate_limit", fake_wait), \
+                    patch.object(bot, "_dc_send_msg_with_stats", return_value=42) as send:
+                for _ in range(50):
+                    self.assertEqual(dc_helpers._dc_reply_with_stats(MagicMock(), 1, 9, "msg"), 42)
+        finally:
+            loop.call_soon_threadsafe(loop.stop)
+            t.join(2)
+        self.assertEqual(len(waits), 50)        # every reply took a token
+        self.assertEqual(send.call_count, 50)
+
+    def test_reply_is_dropped_when_no_slot_comes(self):
+        loop, t = self._loop_in_thread()
+
+        async def never(priority=0):
+            await asyncio.sleep(60)
+
+        try:
+            with patch.object(bot, "main_loop", loop), patch.object(dc_helpers, "_wait_for_global_dc_rate_limit", never), \
+                    patch.object(dc_helpers, "DC_REPLY_SLOT_TIMEOUT", 0.2), \
+                    patch.object(bot, "_dc_send_msg_with_stats") as send:
+                self.assertIsNone(dc_helpers._dc_reply_with_stats(MagicMock(), 1, 9, "msg"))
+        finally:
+            loop.call_soon_threadsafe(loop.stop)
+            t.join(2)
+        send.assert_not_called()
+
+    def test_real_limiter_bounds_a_flood_of_replies(self):
+        """60 /donate commands handled at once on the Delta Chat thread side: only the burst goes out."""
+        loop, t = self._loop_in_thread()
+        security._dc_send_tokens = float(security.DC_SEND_BURST)
+        security._dc_send_tokens_ts = time.monotonic()
+        security._dc_send_dispatcher = None
+        for q in security._dc_send_waiters.values():
+            q.clear()
+        sent = []
+        rpc = MagicMock()
+        rpc.send_msg.side_effect = lambda *a: sent.append(time.monotonic()) or 1
+        b = MagicMock(rpc=rpc)
+        ev = SimpleNamespace(msg=SimpleNamespace(chat_id=9, from_id=33, text="/donate"), payload="", command="/donate")
+        try:
+            with patch.object(bot, "main_loop", loop), patch.object(dc_helpers, "DC_REPLY_SLOT_TIMEOUT", 1.0, create=True), \
+                    patch.object(security, "_notify_owner_about_backlog", lambda: None):
+                threads = [threading.Thread(target=dc_commands.dc_donate_command, args=(b, 1, ev)) for _ in range(60)]
+                start = time.monotonic()
+                for th in threads:
+                    th.start()
+                for th in threads:
+                    th.join(5)
+        finally:
+            loop.call_soon_threadsafe(loop.stop)
+            t.join(2)
+        within = [s for s in sent if s - start < 1.0]
+        print(f"\n[H1] 60 simultaneous /donate commands: {len(within)} replies sent in the first second")
+        self.assertLessEqual(len(within), security.DC_SEND_BURST + 2)
+
+
+class TestChannelsCommandScale(TempDb):
+    def setUp(self):
+        super().setUp()
+        stats = getattr(dc_commands, "_channel_dc_stats", None)
+        if stats is not None:
+            stats.update({"at": 0.0, "by_dc_chat": {}})
+        caching._channels_cache.clear()
+        self.fill_channels()
+        self.fill_message_map()
+
+    def test_1000_requests_for_250_channels_cost_one_pass(self):
+        rpc = MagicMock()
+        rpc.get_basic_chat_info.side_effect = lambda accid, cid: {"name": f"Chan {cid}", "chat_type": "Broadcast"}
+        rpc.get_chat_contacts.return_value = [1, 2, 3]
+        rpc.get_contact.return_value = SimpleNamespace(id=1)
+        b = MagicMock(rpc=rpc)
+        queries = collections.Counter()
+        for name in ("get_bridge_message_count", "get_bridge_message_counts", "get_all_channels"):
+            orig = getattr(database, name, None)
+            if orig is None:
+                continue   # v2.39.0 has no batched count
+
+            def counting(*a, _orig=orig, _name=name, **k):
+                queries[_name] += 1
+                return _orig(*a, **k)
+            patch.object(database, name, counting).start()
+        self.addCleanup(patch.stopall)
+        sent = []
+        reply = "_dc_reply_with_stats" if hasattr(dc_commands, "_dc_reply_with_stats") else None
+        send_patch = patch.object(dc_commands, reply, side_effect=lambda *a: sent.append(a)) if reply else \
+            patch.object(bot, "_dc_send_msg_with_stats", side_effect=lambda *a: sent.append(a))
+        with send_patch, patch.object(bot, "_is_dc_admin", return_value=False):
+            ev = SimpleNamespace(msg=SimpleNamespace(chat_id=9, from_id=33), payload="", command="/channels")
+            with cpu() as c:
+                for _ in range(1000):
+                    dc_commands.channels_command_dc(b, 1, ev)
+        rpc_calls = sum(m.call_count for m in (rpc.get_basic_chat_info, rpc.get_chat_contacts, rpc.get_contact))
+        print(f"\n[H1] /channels x1000 over {N_CHANNELS} channels: {rpc_calls} RPCs, {dict(queries)}, {c.ms:.0f} ms CPU")
+        self.assertEqual(len(sent), 1000)
+        # one pass over the channels (2 RPCs each + the own contact), shared by all requests, plus the
+        # one "is this a private chat" lookup every request makes
+        self.assertLessEqual(rpc_calls, 2 * N_CHANNELS + 1 + 1000)
+        self.assertLessEqual(rpc.get_chat_contacts.call_count, N_CHANNELS)
+        self.assertEqual(queries["get_bridge_message_count"], 0)
+        self.assertLessEqual(queries["get_bridge_message_counts"], 1)
+        text = sent[0][3].text
+        self.assertIn("/channel1 ", text)
+        self.assertIn("— 💬 48", text)   # 12000 rows / 250 channels = 48 per channel
+
+
+# --------------------------------------------------------------------------------------------
+# H2: link previews
+# --------------------------------------------------------------------------------------------
+
+class TestPreviewLimits(TempDb):
+    def setUp(self):
+        super().setUp()
+        reset(dc_events, "_preview_entities", "_preview_resolve_times", "_preview_work_times")
+
+    def tearDown(self):
+        reset(dc_events, "_preview_entities", "_preview_resolve_times", "_preview_work_times")
+        super().tearDown()
+
+    def run_previews(self, n, username_for):
+        from telethon.tl.types import Channel
+        client = MagicMock()
+        client.is_connected.return_value = True
+        channel = MagicMock(spec=Channel)
+        client.get_entity = AsyncMock(return_value=channel)
+        client.get_messages = AsyncMock(return_value=None)
+
+        async def go():
+            with patch.object(bot, "userbot_client", client), \
+                    patch.object(bot, "_extract_public_tg_post_rich", AsyncMock(return_value=None)), \
+                    patch.object(bot, "_async_handle_direct_tg_post", dc_events._async_handle_direct_tg_post), \
+                    patch.object(dc_events, "_react"):
+                for i in range(n):
+                    await dc_events._async_handle_direct_tg_post(MagicMock(), 1, 2, username_for(i), 1000 + i)
+        asyncio.run(go())
+        return client
+
+    def test_500_previews_of_one_channel_resolve_the_name_once(self):
+        client = self.run_previews(500, lambda i: "durov")
+        print(f"\n[H2] 500 previews, one channel: {client.get_entity.await_count} username lookups, "
+              f"{client.get_messages.await_count} message fetches")
+        self.assertLessEqual(client.get_entity.await_count, 1)
+
+    def test_global_budget_caps_work_across_many_senders(self):
+        client = self.run_previews(500, lambda i: "durov")
+        self.assertLessEqual(client.get_messages.await_count, 30)   # the hourly global budget
+
+    def test_username_lookups_are_capped_per_hour(self):
+        with patch.object(dc_events, "PREVIEW_GLOBAL_PER_HOUR", 10 ** 6, create=True), patch.object(dc_events, "PREVIEW_GLOBAL_PER_DAY", 10 ** 6, create=True):
+            client = self.run_previews(400, lambda i: f"channel{i}")
+        self.assertLessEqual(client.get_entity.await_count, 60)   # lookups per hour
+
+    def test_cache_directory_is_capped_oldest_first(self):
+        with tempfile.TemporaryDirectory() as d:
+            now = time.time()
+            for i in range(30):
+                p = os.path.join(d, f"f{i}.xdc")
+                with open(p, "wb") as f:
+                    f.write(b"x" * 1000)
+                os.utime(p, (now - 1000 + i, now - 1000 + i))
+            freed = dc_events._evict_preview_cache(d, max_bytes=10_000)
+            left = sorted(os.listdir(d), key=lambda n: int(n[1:-4]))
+        self.assertEqual(freed, 20_000)
+        self.assertEqual(left, [f"f{i}.xdc" for i in range(20, 30)])   # the newest ten stay
+
+    def test_uncached_preview_file_is_deleted_after_sending(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "bot_post.jpg")
+            open(p, "wb").write(b"x")
+            dc_events._discard_uncached_file(p, cache_allowed=True)
+            self.assertTrue(os.path.exists(p))
+            dc_events._discard_uncached_file(p, cache_allowed=False)
+            self.assertFalse(os.path.exists(p))
+
+
+class TestRichPostItemCaps(unittest.TestCase):
+    def test_a_post_with_100_photos_downloads_at_most_the_cap(self):
+        import formatting
+        PageBlockPhoto = type("PageBlockPhoto", (), {})
+        blocks = []
+        photos = {}
+        for i in range(100):
+            b = PageBlockPhoto()
+            b.photo_id = i
+            b.caption = None
+            blocks.append(b)
+            photos[i] = SimpleNamespace(id=i, sizes=[])
+        client = MagicMock()
+        calls = []
+
+        async def download_media(obj, file=None, thumb=None):
+            calls.append(obj.id)
+            with open(file, "wb") as f:
+                f.write(b"x")
+            return file
+
+        client.download_media = download_media
+        with tempfile.TemporaryDirectory() as d:
+            image_urls, videos = [], []
+            asyncio.run(formatting._process_page_blocks(blocks, photos, {}, client, 1, image_urls, videos, set(), set(), d))
+        print(f"\n[H2] rich post with 100 photos: {len(calls)} downloads")
+        self.assertLessEqual(len(calls), 20)
+
+
+# --------------------------------------------------------------------------------------------
+# L4: per-event costs
+# --------------------------------------------------------------------------------------------
+
+class TestMsgsChangedCost(TempDb):
+    def setUp(self):
+        super().setUp()
+        reset(dc_events, "_seen_pre_messages", "_not_pre_messages", "_own_messages")
+
+    def test_state_changes_of_our_own_messages_cost_one_rpc_in_total(self):
+        rpc = MagicMock()
+        rpc.get_message.return_value = SimpleNamespace(id=5, from_id=1, chat_id=9, download_state="Done", text="x", is_edited=False)
+        b = MagicMock(rpc=rpc)
+        queries = []
+        orig = database.is_pending_download
+        patch.object(database, "is_pending_download", lambda i: (queries.append(i), orig(i))[1]).start()
+        self.addCleanup(patch.stopall)
+        mappings = MagicMock(return_value=[])
+        with patch.object(bot, "tg_app", MagicMock()), patch.object(bot, "main_loop", MagicMock()), \
+                patch.object(database, "get_tg_mappings_with_hash_by_dc_msg_id", mappings):
+            with cpu() as c:
+                for _ in range(1000):   # queued, sent, delivered, read ... for 250 bridged messages
+                    dc_events.handle_dc_message_changed(b, 1, SimpleNamespace(msg_id=5, chat_id=9))
+        print(f"\n[L4] 1000 MsgsChanged for one own message: {rpc.get_message.call_count} get_message RPCs, "
+              f"{mappings.call_count} mapping queries, {c.ms:.0f} ms CPU")
+        self.assertLessEqual(rpc.get_message.call_count, 1)
+        self.assertLessEqual(mappings.call_count, 1)
+
+
+class TestPrune(TempDb):
+    def vm_steps(self, func):
+        conn_steps = [0]
+        real_connect = database._connect
+
+        def counting_connect(*a, **k):
+            conn = real_connect(*a, **k)
+            conn.set_progress_handler(lambda: conn_steps.__setitem__(0, conn_steps[0] + 1) or 0, 100)
+            return conn
+
+        with patch.object(database, "_connect", counting_connect):
+            func()
+        return conn_steps[0]
+
+    def test_prune_costs_a_range_delete_not_a_table_scan(self):
+        self.fill_message_map(n=10005)   # the hourly steady state: a few rows over the cap
+        with cpu() as c:
+            steps = self.vm_steps(lambda: database.cleanup_old_records(limit=10000))
+        conn = database._connect()
+        left = conn.execute("SELECT COUNT(*) FROM message_map").fetchone()[0]
+        conn.close()
+        print(f"\n[L4] prune of 10,005 rows down to 10,000: about {steps * 100} VM steps, {c.ms:.0f} ms CPU")
+        self.assertEqual(left, 10000)
+        self.assertLess(steps, 200)   # v2.39.0: a scan with NOT IN over every row, on every minute
+
+    def test_polls_are_pruned_by_age(self):
+        database.save_poll_context("fresh", 1, 2)
+        conn = database._connect()
+        conn.execute("INSERT INTO polls (poll_id, tg_chat_id, dc_chat_id, created_at) VALUES ('old', 1, 2, ?)",
+                     (int(time.time()) - 40 * 86400,))
+        conn.commit()
+        conn.close()
+        res = database.cleanup_old_records()
+        self.assertEqual(res["polls"], 1)
+        self.assertIsNotNone(database.get_poll_context("fresh"))
+        self.assertIsNone(database.get_poll_context("old"))
+
+
+class TestPendingTimeouts(unittest.TestCase):
+    def test_hundreds_of_waiting_messages_use_one_thread(self):
+        before = threading.active_count()
+        with patch.object(dc_events, "resolve_pending_download", lambda *a, **k: None):
+            for i in range(300):
+                dc_events._schedule_pending_timeout(MagicMock(), 1, i, 0.5)
+            during = threading.active_count()
+            time.sleep(0.8)
+        print(f"\n[L4] 300 waiting attachments: {during - before} extra thread(s)")
+        self.assertLessEqual(during - before, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

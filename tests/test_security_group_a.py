@@ -183,6 +183,7 @@ class TestDirectPostEntities(TempDatabaseTest):
                  (User(bot=True), True, True, True)]
         for entity, bridged, owner, allowed in cases:
             with self.subTest(entity=type(entity).__name__, bridged=bridged, owner=owner, allowed=allowed):
+                dc_events._preview_entities.clear()
                 client = MagicMock()
                 client.get_entity = AsyncMock(return_value=entity)
                 client.get_messages = AsyncMock(return_value=None)

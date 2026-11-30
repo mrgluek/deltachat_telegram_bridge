@@ -5,6 +5,55 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.40.0] - 2026-11-30
+
+Security and load release: all 15 findings of the 2026-11-30 audit of v2.39.0 (3 high, 8 medium, 4 low). Production size when checked (2026-11-30): 67 channels, 12 bridges, 10,000 `message_map` rows, 17 polls. The tests use 250 channels and 12,000 rows.
+
+### Deploy notes (read before updating)
+- **The container no longer runs as root.** On the first start `entrypoint.sh` changes the owner of `./data` to uid 10001 (a one-time `chown -R` on the host directory; it takes a moment per thousand files), sets `./data` to mode 700 and drops its privileges. The Telegram session and the core's account files become owner-only. Use `docker compose exec -u app bridge ...` for commands in a running container.
+- The compose file now sets `read_only: true`, `cap_drop: ALL` (it keeps CHOWN, DAC_OVERRIDE, FOWNER, SETUID and SETGID for the entrypoint, which loses all of them when it drops privileges), `no-new-privileges` and a `pids` limit. Scratch files go to `./data/tmp` (emptied at each start), not to RAM.
+- New setting `TG_CONCURRENT_UPDATES` (default 16), plus `DISPLAY_NAME` and `STATUS_TEXT` passed through (the code already read them, but the compose file never forwarded them).
+- Dependencies are now installed with `--require-hashes` from `requirements.txt` (generated from `requirements.in`). The first rebuild installs the exact versions in the lock (for example Pillow 13.0.0, Telethon 1.46.0, anyio 4.16.0); the suite passes on them.
+- Optional but recommended: `VERIFY_TAGS=1` (and `ALLOWED_SIGNERS=...` for SSH-signed tags) in `.env.local`, then sign release tags with `git tag -s`.
+
+### Security
+- **M1** Strings scraped from the t.me embed page are never used as local paths: only `https://` URLs are kept, and the image and video helpers accept a local file only inside the rich-post input directory (symlinks resolved). Before, an existing file with that name (the database, the Telegram session) would have been packed into the `.xdc` that is sent back.
+- **M2** Delta Chat `/bridge` and `/unbridge` are for the owner and DC sub-admins as soon as the bot has an owner of any kind (key, address or Telegram owner id). The "first contact of the group" fallback is only for a bot without an owner.
+- **M3** The 25 MP pixel limit is set once at import and checked from the header before `convert()`; an oversized sticker or image is refused (and no longer stored raw). Pillow work, zip packaging and the DNS lookup of the URL check run in worker threads, not on the event loop.
+- **M7** `update.sh` can verify signatures (`VERIFY_TAGS=1`, the same check for GitHub and the mirror). Dependencies are pinned with hashes. Not fixable in code: who may push tags, and signing the releases (see the PR notes).
+- **M8** `umask 077`; at start the session file, the databases and the whole data directory (core account directory) are set to owner-only, also when an earlier release created them as 644; non-root container user, read-only root file system, dropped capabilities. `init tg <token>` warns that a token on the command line stays in the shell history.
+- **L2** `/initadmin` is refused while the sender's key is not known, so an owner is never matched by an address alone.
+
+### Load (the owner's gate; numbers from `tests/test_audit_load.py`, v2.39.0 versus this release)
+| Path (size) | Before | After |
+|---|---|---|
+| **H3** reconcile pass, 250 channels, 5 with new posts: Telegram requests | 505 | 8 (3 dialog pages + 5 history fetches) |
+| **H3** quiet pass, 250 channels | 500 | 3 |
+| **H3** 20 dead channels, requests in the second pass | 270 | 0 (backoff 3 min up to 1 h) |
+| **H3** stats refresh (`GetFullChannel`) | all channels in a burst every hour | at most ceil(N/20) per pass, each channel once an hour |
+| **H1** `/channels` x1000 requests, 250 channels, 12,000 rows | 751,000 RPCs, 250,000 `COUNT` queries, 10.8 s CPU | 1,501 RPCs (500 for the one shared pass), 1 grouped query, 18 ms CPU |
+| **H1** 60 command replies at once | 60 sent in the first second | 5 (the send burst) |
+| **H2** 500 link previews of one channel | 500 username lookups, 500 fetches | 1 lookup, 30 fetches (global budget) |
+| **H2** post with 100 photos | 100 downloads | 20 |
+| **M5** outbox check, 300 tracked messages, 5 checks | 1,500 `get_message` RPCs | 40 |
+| **M6** channel post queued behind 40 group messages | sent 41st | sent 5th |
+| **L4** 1000 `MsgsChanged` of one own message | 1,000 RPCs + 1,000 queries | 1 RPC, 0 queries |
+| **L4** pruning 10,005 rows to 10,000 | 150,100 SQLite VM steps, every minute | 100 steps, every hour |
+| **L4** 300 waiting attachments | 300 timer threads | 1 thread |
+
+CPU time is process CPU with a zero-latency fake Telegram, so it shows the bridge's own cost, not network time.
+
+### Fixed / changed
+- **H1** Command replies (all `/commands`, `/channelN`, the greeting) take a token from the global send limiter and are dropped after 10 s without one. A per-sender limit of 6 commands a minute applies to every Delta Chat command. `/channels` is built once per 10 minutes per view (one grouped count query, one RPC pass), not per request.
+- **H2** Link previews: global budget (30 an hour, 300 a day for work that is not a cache hit), resolved usernames are cached (1 h, failures 10 min) with at most 60 real lookups an hour (then the public web embed is used), the preview cache directory is capped at 200 MB (oldest first), uncached preview files are deleted after sending, a rich post fetches at most 20 images and 3 videos.
+- **H3** Reconciliation reads the dialog list once per pass (100 dialogs per request, each with the newest message id) and fetches history only for channels with new posts; a channel that fails is retried with backoff; the hourly membership sync no longer resolves every channel; subscriber counts are refreshed a few channels per pass.
+- **M4** Telegram updates are handled concurrently (`TG_CONCURRENT_UPDATES`); the messages of one chat still go through one at a time, in order.
+- **M5** The outbox check asks for at most 8 messages (the oldest first) instead of every tracked one; the tracking list is capped at 200.
+- **M6** Every fifth send goes to a waiting channel post even while groups keep sending; the sends that skipped the limiter (Bot API channel posts, polls, edits, alerts) now go through it.
+- **L1** The six private-chat checks use the real `chat_type` field. The first-contact greeting, `/stats` and `/channels` in a private chat, and the group-only check of `/bridge` and `/unbridge` work now. The greeted contacts are one bounded list in `config`, not a row each.
+- **L3** `polls` are pruned after 30 days; userbot queues hold at most 500 events per chat (dropped posts are fetched again by reconciliation); the admin-alert dicts are bounded; the "bot made admin of a channel" and "bulk deletion blocked" notices are throttled.
+- **L4** `MsgsChanged` of our own messages is ignored after the first look; the row cap is pruned hourly with a range delete; no attachment download is requested for a chat that is over its rate limit; one thread runs all pending-download timeouts.
+
 ## [2.39.0] - 2026-11-28
 
 ### Added

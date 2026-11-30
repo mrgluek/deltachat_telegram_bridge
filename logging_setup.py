@@ -165,6 +165,7 @@ def _send_admin_dc_message_bg(text: str):
 
 
 ADMIN_ALERT_THROTTLE_SECONDS = 3600
+ADMIN_ALERT_MAX_KEYS = 500
 _admin_alert_last_sent: dict[str, float] = {}
 _admin_alert_suppressed: dict[str, int] = {}
 _admin_alert_lock = threading.Lock()
@@ -185,6 +186,15 @@ def _admin_alert_check(key: str, now: Optional[float] = None) -> tuple[bool, int
         if last is not None and now - last < ADMIN_ALERT_THROTTLE_SECONDS:
             _admin_alert_suppressed[key] = _admin_alert_suppressed.get(key, 0) + 1
             return False, 0
+        if len(_admin_alert_last_sent) >= ADMIN_ALERT_MAX_KEYS:
+            # Distinct error texts must not grow these dicts without bound: forget expired keys,
+            # and everything if that does not make room.
+            for k in [k for k, t in _admin_alert_last_sent.items() if now - t >= ADMIN_ALERT_THROTTLE_SECONDS]:
+                _admin_alert_last_sent.pop(k, None)
+                _admin_alert_suppressed.pop(k, None)
+            if len(_admin_alert_last_sent) >= ADMIN_ALERT_MAX_KEYS:
+                _admin_alert_last_sent.clear()
+                _admin_alert_suppressed.clear()
         _admin_alert_last_sent[key] = now
         return True, _admin_alert_suppressed.pop(key, 0)
 
@@ -291,6 +301,8 @@ async def _handle_channel_access_revoked(target_id: int | str, reason: str = "Ac
                 "The technical account (Userbot) was banned or removed from this Telegram channel, or the channel was made private.\n\n"
                 "Message forwarding from Telegram has been paused."
             )
+            from security import _wait_for_global_dc_rate_limit
+            await _wait_for_global_dc_rate_limit()
             await asyncio.to_thread(_bot_module.dc_bot_instance.rpc.send_msg, _bot_module.dc_accid, dc_chat_id, MsgData(text=dc_notice))
         except Exception as dc_err:
             logger.debug(f"Could not send access revoked alert to DC channel {dc_chat_id}: {dc_err}")

@@ -19,6 +19,7 @@ import dc_fingerprint
 from deltachat2 import MsgData
 
 from caching import files_are_identical
+from security import _wait_for_global_dc_rate_limit, PRIORITY_GROUP
 
 logger = logging.getLogger("tg_dc_bridge")
 
@@ -54,6 +55,7 @@ async def async_update_channels_dc(bot, accid, reply_chat_id, target_channel_id=
     try:
         # Send a starting status message
         target_str = f" channel #{target_channel_id}" if target_channel_id is not None else "s"
+        await _wait_for_global_dc_rate_limit()
         status_msg_id = await asyncio.to_thread(_dc_send_msg_with_stats, bot, accid, reply_chat_id, MsgData(text=f"🔄 Updating{target_str} from Telegram..."))
         if not status_msg_id:
             logger.error("Could not send update status message to DC.")
@@ -282,6 +284,12 @@ def _dc_subadmin_fp(bot, accid, from_id):
         return None
 
 
+def _bot_has_owner() -> bool:
+    """True once the bot has an owner: a Delta Chat key or address, or a Telegram owner id."""
+    return bool(database.get_admin_fingerprint() or database.get_admin_email()
+                or database.get_config("admin_tg_id"))
+
+
 def _is_dc_admin(bot, accid, from_id):
     """Checks if a Delta Chat user is the bot administrator."""
     try:
@@ -333,6 +341,39 @@ def _dc_send_msg_with_stats(bot, accid, chat_id, msg_data):
     except Exception as e:
         logger.error(f"Failed to send DC message to chat {chat_id} on account {accid}: {e}")
         raise e
+
+
+# A command reply waits at most this long for a send slot; after that it is dropped.
+DC_REPLY_SLOT_TIMEOUT = 10.0
+
+
+def _dc_reply_with_stats(bot, accid, chat_id, msg_data):
+    """Send a command reply from a Delta Chat handler thread through the global send limiter.
+
+    Command replies used to bypass the limiter, so one stranger sending /help in a loop could use
+    up the relay's whole send budget. The reply takes a token like every other send (group
+    priority), waits at most DC_REPLY_SLOT_TIMEOUT seconds for it and is dropped after that.
+    Without a running event loop (tests, start-up) it is sent at once."""
+    import bot as _bot_module
+    loop = getattr(_bot_module, "main_loop", None)
+    try:
+        on_loop_thread = asyncio.get_running_loop() is loop
+    except RuntimeError:
+        on_loop_thread = False
+    is_running = getattr(loop, "is_running", None)
+    if callable(is_running) and is_running() and not on_loop_thread:
+        try:
+            fut = asyncio.run_coroutine_threadsafe(_wait_for_global_dc_rate_limit(PRIORITY_GROUP), loop)
+        except RuntimeError:
+            fut = None
+        if fut is not None:
+            try:
+                fut.result(timeout=DC_REPLY_SLOT_TIMEOUT)
+            except Exception:
+                fut.cancel()
+                logger.warning(f"Command reply to chat {chat_id} dropped: no send slot within {DC_REPLY_SLOT_TIMEOUT:.0f}s")
+                return None
+    return _bot_module._dc_send_msg_with_stats(bot, accid, chat_id, msg_data)
 
 
 async def _userbot_leave_chat(tg_chat_id: int):

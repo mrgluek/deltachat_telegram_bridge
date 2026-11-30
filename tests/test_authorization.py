@@ -17,6 +17,7 @@ import bot
 import database
 import dc_commands
 import dc_events
+import security
 import tg_commands
 import tg_events
 
@@ -192,6 +193,7 @@ class AuthorizationTests(unittest.TestCase):
             for private_chat in (False, True):
                 for qr in (False, True):
                     with self.subTest(username=username, private_chat=private_chat, qr=qr):
+                        security._command_hits.clear()   # not what this test is about
                         self.event.msg.text = f'/channel{cid}' + ('qr' if qr else '')
                         with patch.object(bot, '_is_dc_admin', return_value=True), \
                              patch.object(bot, '_is_private_chat', return_value=private_chat), \

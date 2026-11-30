@@ -78,7 +78,8 @@ class TestOwnFingerprintCache(unittest.TestCase):
         event.msg.chat_id = 10
         event.msg.from_id = 5
         event.msg.text = f"/channel{cid}"
-        with patch.object(bot, "_dc_send_msg_with_stats") as send:
+        # The per-sender command limit has its own test; here every message must reach the handler.
+        with patch.object(bot, "_dc_send_msg_with_stats") as send, patch.object(dc_events, "security_allow_command", return_value=True):
             for _ in range(1000):
                 dc_events.handle_dc_message(b, 1, event)
         self.assertEqual(send.call_count, 1000)

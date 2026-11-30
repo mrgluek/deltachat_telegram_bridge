@@ -60,7 +60,7 @@ Built using `deltabot-cli-py` and `python-telegram-bot` (`asyncio`).
    ```bash
    python3 -m venv venv
    source venv/bin/activate
-   pip install -r requirements.txt
+   pip install --require-hashes -r requirements.txt
    ```
 
 ## Setup and Running (Local / venv)
@@ -102,8 +102,10 @@ Built using `deltabot-cli-py` and `python-telegram-bot` (`asyncio`).
 ## Setup with Docker Compose (Recommended)
 
 > [!IMPORTANT]
+> **Since 2.40.0 the bot does not run as root.** The container starts `entrypoint.sh` as root only to give `./data` to an unprivileged user (uid 10001) on the first start, and then drops every privilege. The root file system is read-only, all capabilities are dropped, and `./data` is owner-only (mode 700, files 600). On the host `./data` therefore belongs to uid 10001 afterwards (a one-time `chown`, done by the entrypoint). To run a command in a running container use `docker compose exec -u app bridge ...`; `docker compose run --rm bridge ...` already runs as the unprivileged user. Files made as root by a plain `exec` are handed back at the next start.
+>
 > **Breaking Change (June 2026):**
-> The bot's execution user inside the Docker container has been changed to `root` (matching other Delta Chat bots). All configuration and runtime data are now centralized under a single `./data` directory on the host to make backups simpler and cleaner.
+> All configuration and runtime data are centralized under a single `./data` directory on the host to make backups simpler and cleaner.
 >
 > If you are migrating from an older installation:
 > 1. Stop the bot: `docker compose down`
@@ -153,6 +155,10 @@ The bot supports customizing message retention and attachment size limits via en
 |----------------------|-------------|---------------|
 | `DELETE_DEVICE_AFTER` | Local message retention duration (in seconds). Delta Chat core automatically deletes messages older than this. | `604800` (7 days) |
 | `MAX_ATTACHMENT_SIZE_MB` | Maximum size of attachments to download and relay (in megabytes). Files larger than this will be skipped. | `50` |
+| `TG_CONCURRENT_UPDATES` | How many Telegram updates are handled at the same time (1-256). Messages of one chat are still handled in order; a slow download in one chat no longer holds up the other chats and the commands. | `16` |
+| `DISPLAY_NAME`, `STATUS_TEXT` | Name and status text of the Delta Chat bot account, set at start (empty = leave as it is). | *(empty)* |
+
+Every setting must also be listed in the `environment` section of `docker-compose.yml`, otherwise it never reaches the container (`tests/test_deploy_files.py` checks this). `.env.example` shows all of them.
 
 ### Setting Environment Variables
 
@@ -184,6 +190,7 @@ The repository includes an `update.sh` script that deploys the newest release: t
 
 Options in `.env.local` (next to `update.sh`):
 
+- `VERIFY_TAGS=1` deploys only a release whose signature checks out (`git verify-tag`, or `git verify-commit` for a branch). **Recommended:** without it, anyone who can push a `vX.Y.Z` tag to GitHub (or to the mirror, while GitHub is unreachable) gets code run on the server within 15 minutes. Sign release tags with `git tag -s`. With an SSH signing key set `ALLOWED_SIGNERS=/path/to/allowed_signers` as well (the file lists the keys that may sign releases, `git help gitformat-signature`); GPG-signed tags are checked against the deploy user's keyring. The same check applies to whichever remote the tag came from.
 - `UPDATE_REF=v2.30.0` stays on that release (to roll back; remove it to follow new releases again).
 - `UPDATE_REF=master` follows the branch instead of releases.
 - `MONITOR_URL=https://...` pings a healthcheck on start, success and failure.
@@ -262,7 +269,9 @@ The bot needs to be added to the Telegram group. When you bridge from Telegram, 
 
 - Management commands (`/bridge`, `/unbridge`, `/id`) are restricted to group admins or bot owner (see below). The full permission matrix is in [PERMISSIONS.md](PERMISSIONS.md).
 - When an owner key (fingerprint) is configured, the owner is recognised by the key alone; the e-mail address is not compared as a fallback.
-- Direct `t.me` link previews read only channels and supergroups through the userbot, at most 5 per sender per minute.
+- Direct `t.me` link previews read only channels and supergroups through the userbot: at most 5 per sender per minute, 30 an hour and 300 a day in total (cache hits are free), at most 60 username lookups an hour, at most 20 images and 3 videos fetched per post, and the preview cache on disk is capped at 200 MB (oldest files first).
+- Delta Chat commands: at most 6 a minute per sender (more are dropped without an answer), and every reply goes through the same send limiter as relayed messages. `/channels` is built once per 10 minutes and shared.
+- Files: the process runs with `umask 077`; at start the Telegram session, the databases and the core's account directory are set to owner-only (`DATA_DIR`, set by the compose file). Dependencies are pinned with hashes (`requirements.txt`, generated from `requirements.in`).
 - Messages are rate-limited to **30 messages per minute per chat** to prevent flooding.
 - **Global outgoing limit**: The bot enforces a global limit of **60 messages per minute** across all Delta Chat interactions to stay within chatmail server limits.
 - **Deletion Safety Guard**: To prevent accidental data loss, the bot limits automatic deletion sync to **5 messages per 60 seconds**. Bulk deletions are blocked and reported to the admin. Note: technical deletions (like replacing an old message during an edit fallback) are exempt from this limit.
@@ -275,14 +284,14 @@ The bot needs to be added to the Telegram group. When you bridge from Telegram, 
   **Important Note:** Setting `admin_tg` locks the Telegram management commands so that *only* this user can manage the bot (the help text will dynamically change to **Mode: Private (bot owner only)**).
   
   ```bash
-  docker compose exec bridge python bot.py init admin_tg YOUR_TELEGRAM_ID
+  docker compose exec -u app bridge python bot.py init admin_tg YOUR_TELEGRAM_ID
   ```
 
 - **Set Global Admin (Delta Chat)**: Configures a Delta Chat email to receive bot error logs via direct message (similar errors are sent at most once per hour, with a count of suppressed repeats).
   **Important Note:** Setting `admin_dc` locks the `/bridge` and `/unbridge` commands so that *only* this user can use them (the help text will dynamically change to **Mode: Private (bot owner only)**).
   
   ```bash
-  docker compose exec bridge python bot.py init admin_dc admin@example.com
+  docker compose exec -u app bridge python bot.py init admin_dc admin@example.com
   ```
 
 - **Add Backup Relay (Transport)**: Link multiple mail servers. Relay selection and failover are handled by the Delta Chat core (2.61+): it sends via the newest relay first and falls back to the next one if a relay is unreachable. The former `/setprimary` and `/resilient` commands are deprecated and only reply with this explanation.
@@ -297,7 +306,7 @@ The bot needs to be added to the Telegram group. When you bridge from Telegram, 
 
 Since the bot depends on `deltabot-cli-py`, you have access to a variety of other management commands. These commands do **not** require the `--telegram-token` argument.
 
-If you are using **Docker**, run these commands using `docker-compose exec bridge python bot.py ...` (if the bot is running) or `docker-compose run --rm bridge python bot.py ...` (if stopped).
+If you are using **Docker**, run these commands using `docker compose exec -u app bridge python bot.py ...` (if the bot is running) or `docker-compose run --rm bridge python bot.py ...` (if stopped).
 If you are running **locally**, use `venv/bin/python bot.py ...`.
 
 Here are the commands (shown for Docker, assuming the container is running):
@@ -468,7 +477,7 @@ If you want to bridge channels where you cannot add the bot as an administrator,
 
 ### 2. Configure Credentials
 
-Run these commands inside your environment (or via `docker-compose exec bridge python bot.py ...`):
+Run these commands inside your environment (or via `docker compose exec -u app bridge python bot.py ...`):
 
 ```bash
 python bot.py init api_id YOUR_API_ID

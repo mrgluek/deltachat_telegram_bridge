@@ -234,6 +234,18 @@ TG_MAX_MSG_LEN = 4000   # Telegram limit is 4096; leave margin
 DC_MAX_MSG_LEN = 10000   # Practical DC limit
 MAX_ATTACHMENT_SIZE = int(os.environ.get("MAX_ATTACHMENT_SIZE_MB", "50")) * 1024 * 1024
 
+# Telegram updates handled at the same time. A slow update (a 40 MB video download, a wait for a
+# send slot) used to hold every other group, command and reaction behind it. Messages of one chat
+# are still handled one after the other (tg_events._per_chat_serial), so their order is kept.
+def _env_int(name: str, default: int, low: int = 1, high: int = 256) -> int:
+    try:
+        return max(low, min(high, int(os.environ.get(name, default))))
+    except (TypeError, ValueError):
+        return default
+
+
+TG_CONCURRENT_UPDATES = _env_int("TG_CONCURRENT_UPDATES", 16)
+
 db_lock = threading.Lock()
 
 from dc_commands import (
@@ -476,13 +488,13 @@ def on_start(bot, _args):
         except Exception as e:
             bot.logger.error(f"Failed to generate QR code: {e}")
 
-        # Start periodic background cleanup & stats flush worker (every 60s)
+        # Start periodic background stats flush worker (every 60s). The row caps are pruned hourly
+        # by db_cleanup_loop (cleanup_old_messages), not here.
         def _bg_cleanup_worker():
             while True:
                 time.sleep(60)
                 try:
                     database.flush_transport_stats()
-                    database.cleanup_old_records()
                 except Exception as e:
                     bot.logger.debug(f"Background cleanup error: {e}")
 
@@ -861,6 +873,7 @@ async def main():
         .token(token)
         .request(custom_request)
         .get_updates_request(custom_get_updates_request)
+        .concurrent_updates(TG_CONCURRENT_UPDATES)
         .build()
     )
     tg_app.add_error_handler(tg_error_handler)
@@ -1104,6 +1117,20 @@ async def main():
         sys.exit(1)
 
 
+def _harden_runtime():
+    """Owner-only files from now on (umask 077, inherited by the Delta Chat core process), and fix
+    the modes of what earlier releases created with the default umask: the Telegram session, the
+    databases, the core's account directory. The data directory is only walked when DATA_DIR says
+    which one it is (the Docker setup does); the session files are always fixed."""
+    import file_perms
+    os.umask(0o077)
+    data_dir = os.environ.get("DATA_DIR")
+    if data_dir:
+        file_perms.harden_data_dir(data_dir, USERBOT_SESSION_PATH)
+    else:
+        file_perms.harden_session_files(USERBOT_SESSION_PATH)
+
+
 def run_cli():
     """Entry point body for `python bot.py ...`. Called only via the `if __name__ ==
     "__main__"` guard below, which re-imports this file under its canonical module
@@ -1113,11 +1140,14 @@ def run_cli():
     every other module's `import bot` pointed at an inert, never-started duplicate
     with dc_bot_instance/tg_app/userbot_client stuck at None.
     """
+    _harden_runtime()
     _register_dc_cli_hooks()
     if "init" in sys.argv:
         init_idx = sys.argv.index("init")
         if len(sys.argv) > init_idx + 1 and sys.argv[init_idx + 1] == "tg":
             if len(sys.argv) > init_idx + 2:
+                print("Warning: a token on the command line stays in the shell history and the process list. "
+                      "Run `init tg` without an argument to be asked for it (input hidden).", file=sys.stderr)
                 database.set_config("telegram_token", sys.argv[init_idx + 2])
             else:
                 token = getpass.getpass("Enter your Telegram Bot Token (input will be hidden): ").strip()

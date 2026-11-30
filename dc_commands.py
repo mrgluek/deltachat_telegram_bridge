@@ -24,11 +24,13 @@ through a function-local `import bot as _bot_module`, same pattern as
 the rest of this refactor.
 """
 import asyncio
+import functools
 import html
 import json
 import logging
 import os
 import re
+import threading
 import time
 from typing import Optional
 
@@ -50,18 +52,50 @@ from security import _reload_filter_cache
 import security
 import group_watch
 import userbot
-from caching import _clear_dc_caches, _invalidate_dc_channel_cache, invalidate_channels_cache, _get_cached_last_msg_id
+from caching import get_cached_channels_text, set_cached_channels_text, _clear_dc_caches, _invalidate_dc_channel_cache, invalidate_channels_cache, _get_cached_last_msg_id
 from live_locations import get_live_location
-from dc_helpers import async_update_channels_dc, _userbot_leave_chat
+from dc_helpers import async_update_channels_dc, _userbot_leave_chat, _dc_reply_with_stats, _parse_chat_info_is_private, _bot_has_owner
 from tg_events import _add_channel_bridge, _send_bot_message
 from userbot import sync_userbot_channels, run_channel_catchup, _channel_workers, _channel_queues
 
 logger = logging.getLogger("tg_dc_bridge")
 
-VERSION = "2.39.0"
+VERSION = "2.40.0"
 # Attachments over 64 KB are only downloaded for bridged groups (see dc_events)
 DOWNLOAD_LIMIT = 65536
 dc_cli = BotCli("tgbridge")
+
+
+def _install_command_rate_limit(cli) -> None:
+    """Gate every Delta Chat command handler behind a per-sender limit (security.allow_command).
+
+    Any stranger can write to the bot. Without a limit each command costs a reply (a mail the relay
+    counts against the bot's send budget) and some cost RPCs on the single event thread. Over the
+    limit a command is dropped without an answer. The decorated function itself is returned
+    unchanged, so calling a handler directly (tests, other modules) bypasses the gate."""
+    original_on = cli.on
+
+    def on(event):
+        decorator = original_on(event)
+        if not (isinstance(event, events.NewMessage) and getattr(event, "command", None)):
+            return decorator
+
+        def register(func):
+            @functools.wraps(func)
+            def gated(bot, accid, ev):
+                sender = (accid, getattr(getattr(ev, "msg", None), "from_id", None))
+                if not security.allow_command(sender):
+                    logger.info(f"Command {getattr(ev, 'command', '')} from contact {sender[1]} dropped: per-sender command limit")
+                    return None
+                return func(bot, accid, ev)
+            decorator(gated)
+            return func
+        return register
+
+    cli.on = on
+
+
+_install_command_rate_limit(dc_cli)
 
 
 RELAY_SELECTION_NOTE = (
@@ -77,9 +111,9 @@ def setprimary_command(bot, accid, event):
     import bot as _bot_module
     msg = event.msg
     if not _bot_module._is_dc_admin(bot, accid, msg.from_id):
-        _bot_module._dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ Only the bot administrator can use /setprimary."))
+        _dc_reply_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ Only the bot administrator can use /setprimary."))
         return
-    _bot_module._dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text=f"⚠️ /setprimary is deprecated and disabled. {RELAY_SELECTION_NOTE}"))
+    _dc_reply_with_stats(bot, accid, msg.chat_id, MsgData(text=f"⚠️ /setprimary is deprecated and disabled. {RELAY_SELECTION_NOTE}"))
 
 
 @dc_cli.on(events.NewMessage(command="/resilient"))
@@ -88,9 +122,9 @@ def resilient_command(bot, accid, event):
     import bot as _bot_module
     msg = event.msg
     if not _bot_module._is_dc_admin(bot, accid, msg.from_id):
-        _bot_module._dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ Only the bot administrator can use /resilient."))
+        _dc_reply_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ Only the bot administrator can use /resilient."))
         return
-    _bot_module._dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text=f"⚠️ /resilient is deprecated and disabled. {RELAY_SELECTION_NOTE}"))
+    _dc_reply_with_stats(bot, accid, msg.chat_id, MsgData(text=f"⚠️ /resilient is deprecated and disabled. {RELAY_SELECTION_NOTE}"))
 
 
 @dc_cli.on(events.NewMessage(command="/richmode"))
@@ -99,7 +133,7 @@ def richmode_command(bot, accid, event):
     import bot as _bot_module
     msg = event.msg
     if not _bot_module._is_dc_admin(bot, accid, msg.from_id):
-        _bot_module._dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ Only the bot administrator can use /richmode."))
+        _dc_reply_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ Only the bot administrator can use /richmode."))
         return
 
     arg = event.payload.strip().lower() if event.payload else ""
@@ -115,17 +149,17 @@ def richmode_command(bot, accid, event):
                 f"• `/richmode both` — Send WebXDC app and also send extra photos separately\n"
                 f"• `/richmode off` — Disable rich post packaging (legacy fallback)"
             )
-            _bot_module._dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text=status_text))
+            _dc_reply_with_stats(bot, accid, msg.chat_id, MsgData(text=status_text))
             return
 
         if arg in ("webxdc", "split", "both", "off"):
             database.set_rich_mode(arg)
-            _bot_module._dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text=f"✅ Telegram rich post relay mode set to **{arg}**."))
+            _dc_reply_with_stats(bot, accid, msg.chat_id, MsgData(text=f"✅ Telegram rich post relay mode set to **{arg}**."))
         else:
-            _bot_module._dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ Invalid mode. Use `/richmode webxdc`, `/richmode split`, `/richmode both`, or `/richmode off`."))
+            _dc_reply_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ Invalid mode. Use `/richmode webxdc`, `/richmode split`, `/richmode both`, or `/richmode off`."))
     except Exception as e:
         logger.error(f"Failed to update richmode: {e}")
-        _bot_module._dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ Failed to update richmode."))
+        _dc_reply_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ Failed to update richmode."))
 
 
 HELP_PRIVATE_NOTE = "\n\n💬 Sent privately because you asked in a group. Use /help@tg there to show it to everyone."
@@ -155,7 +189,7 @@ def help_command(bot, accid, event):
     chat_id = _get_help_chat_id(bot, accid, msg)
     if chat_id != msg.chat_id:
         help_msg += HELP_PRIVATE_NOTE
-    _bot_module._dc_send_msg_with_stats(bot, accid, chat_id, MsgData(text=help_msg))
+    _dc_reply_with_stats(bot, accid, chat_id, MsgData(text=help_msg))
 
 
 @dc_cli.on(events.NewMessage(command="/initadmin"))
@@ -164,32 +198,35 @@ def initadmin_command(bot, accid, event):
     import bot as _bot_module
     msg = event.msg
     if not _bot_module._is_private_chat(bot, accid, msg.chat_id):
-        _bot_module._dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ For security reasons, /initadmin can only be used in a private 1:1 chat with the bot."))
+        _dc_reply_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ For security reasons, /initadmin can only be used in a private 1:1 chat with the bot."))
         return
 
     admin_email = database.get_admin_email()
     admin_fp = database.get_admin_fingerprint()
 
     if admin_email or admin_fp:
-        _bot_module._dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ Admin is already set. Use `set_admin.py` on the server to change."))
+        _dc_reply_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ Admin is already set. Use `set_admin.py` on the server to change."))
         return
     if database.get_config("admin_tg_id"):
-        _bot_module._dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ The bot already has an owner (set in Telegram). Use `set_admin.py` on the server to set the Delta Chat admin."))
+        _dc_reply_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ The bot already has an owner (set in Telegram). Use `set_admin.py` on the server to set the Delta Chat admin."))
         return
 
     contact = bot.rpc.get_contact(accid, msg.from_id)
     email = contact.address
-    database.set_admin_email(email)
 
+    # The owner is bound to the sender's key. Without a key an address alone would make "owner"
+    # whoever writes from that address, so /initadmin is refused until the key is known.
     fp = _bot_module._get_contact_fingerprint(bot, accid, msg.from_id, contact=contact)
-    if fp:
-        first_fp = fp.split(',')[0]
-        database.set_admin_fingerprint(first_fp)
-        _bot_module._dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text=
-            f"✅ You are now the admin!\n\nEmail: `{email}`\nFingerprint: `{first_fp[-8:]}`"))
-    else:
-        _bot_module._dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text=
-            f"✅ You are now the admin!\n\nEmail: `{email}`\n⚠️ Fingerprint not available yet (will be used after key exchange)."))
+    if not fp:
+        _dc_reply_with_stats(bot, accid, msg.chat_id, MsgData(text=
+            "❌ Your encryption key is not known to the bot yet, so it cannot bind the admin to it. "
+            "Send any message (e.g. /help) and try /initadmin again in a minute."))
+        return
+    first_fp = fp.split(',')[0]
+    database.set_admin_fingerprint(first_fp)
+    database.set_admin_email(email)
+    _dc_reply_with_stats(bot, accid, msg.chat_id, MsgData(text=
+        f"✅ You are now the admin!\n\nEmail: `{email}`\nFingerprint: `{first_fp[-8:]}`"))
 
 
 def _read_core_transport_state(bot, accid) -> Optional[dict]:
@@ -284,18 +321,18 @@ def transports_command(bot, accid, event):
     import bot as _bot_module
     msg = event.msg
     if not _bot_module._is_dc_admin(bot, accid, msg.from_id):
-        _bot_module._dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ Only the bot administrator can use /transports."))
+        _dc_reply_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ Only the bot administrator can use /transports."))
         return
 
     try:
         transports = bot.rpc.list_transports(accid)
     except Exception as e:
         logger.error(f"Failed to list transports: {e}")
-        _bot_module._dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ Failed to list transports."))
+        _dc_reply_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ Failed to list transports."))
         return
 
     if not transports:
-        _bot_module._dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="No transports configured."))
+        _dc_reply_with_stats(bot, accid, msg.chat_id, MsgData(text="No transports configured."))
         return
 
     rpc_addrs = [t.get('addr', '') if isinstance(t, dict) else getattr(t, 'addr', '') for t in transports]
@@ -362,7 +399,7 @@ def transports_command(bot, accid, event):
                  "\"Not published\" relays are not announced to contacts.")
     if not state:
         lines.append("(Sending relay unknown: could not read the core database.)")
-    _bot_module._dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="\n".join(lines)))
+    _dc_reply_with_stats(bot, accid, msg.chat_id, MsgData(text="\n".join(lines)))
 
 
 @dc_cli.on(events.NewMessage(command="/addtransport"))
@@ -371,16 +408,16 @@ def addtransport_command(bot, accid, event):
     import bot as _bot_module
     msg = event.msg
     if not _bot_module._is_dc_admin(bot, accid, msg.from_id):
-        _bot_module._dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ Only the bot administrator can use /addtransport."))
+        _dc_reply_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ Only the bot administrator can use /addtransport."))
         return
 
     if not _bot_module._is_private_chat(bot, accid, msg.chat_id):
-        _bot_module._dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ For security reasons, /addtransport can only be used in a private 1:1 chat with the bot."))
+        _dc_reply_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ For security reasons, /addtransport can only be used in a private 1:1 chat with the bot."))
         return
 
     payload = event.payload.strip()
     if not payload:
-        _bot_module._dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(
+        _dc_reply_with_stats(bot, accid, msg.chat_id, MsgData(
             text="Usage:\n"
                  "/addtransport DCACCOUNT:server.example\n"
                  "/addtransport user@example.com password123"
@@ -390,21 +427,21 @@ def addtransport_command(bot, accid, event):
     try:
         if payload.startswith("DCACCOUNT:"):
             bot.rpc.add_transport_from_qr(accid, payload)
-            _bot_module._dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text=f"✅ Backup transport added via chatmail URI."))
+            _dc_reply_with_stats(bot, accid, msg.chat_id, MsgData(text=f"✅ Backup transport added via chatmail URI."))
         else:
             parts = payload.split(None, 1)
             if len(parts) < 2:
-                _bot_module._dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(
+                _dc_reply_with_stats(bot, accid, msg.chat_id, MsgData(
                     text="❌ For email accounts, provide both address and password:\n"
                          "/addtransport user@example.com password123"
                 ))
                 return
             addr, password = parts[0], parts[1]
             bot.rpc.add_or_update_transport(accid, {"addr": addr, "password": password})
-            _bot_module._dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text=f"✅ Backup transport `{addr}` added."))
+            _dc_reply_with_stats(bot, accid, msg.chat_id, MsgData(text=f"✅ Backup transport `{addr}` added."))
     except Exception as e:
         logger.error(f"Failed to add transport: {e}")
-        _bot_module._dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ Failed to add transport."))
+        _dc_reply_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ Failed to add transport."))
 
 
 @dc_cli.on(events.NewMessage(command="/rmtransport"))
@@ -413,12 +450,12 @@ def rmtransport_command(bot, accid, event):
     import bot as _bot_module
     msg = event.msg
     if not _bot_module._is_dc_admin(bot, accid, msg.from_id):
-        _bot_module._dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ Only the bot administrator can use /rmtransport."))
+        _dc_reply_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ Only the bot administrator can use /rmtransport."))
         return
 
     addr = event.payload.strip()
     if not addr:
-        _bot_module._dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="Usage: /rmtransport user@example.com"))
+        _dc_reply_with_stats(bot, accid, msg.chat_id, MsgData(text="Usage: /rmtransport user@example.com"))
         return
 
     try:
@@ -428,22 +465,22 @@ def rmtransport_command(bot, accid, event):
             a = t.get('addr', '') if isinstance(t, dict) else getattr(t, 'addr', '')
             transport_addrs.append(a)
         if len(transport_addrs) <= 1:
-            _bot_module._dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ Cannot remove the last transport."))
+            _dc_reply_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ Cannot remove the last transport."))
             return
         if addr not in transport_addrs:
-            _bot_module._dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text=f"❌ Transport `{addr}` not found."))
+            _dc_reply_with_stats(bot, accid, msg.chat_id, MsgData(text=f"❌ Transport `{addr}` not found."))
             return
     except Exception as e:
         logger.error(f"Failed to check transports: {e}")
-        _bot_module._dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ Failed to check transports."))
+        _dc_reply_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ Failed to check transports."))
         return
 
     try:
         bot.rpc.delete_transport(accid, addr)
-        _bot_module._dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text=f"✅ Transport `{addr}` removed."))
+        _dc_reply_with_stats(bot, accid, msg.chat_id, MsgData(text=f"✅ Transport `{addr}` removed."))
     except Exception as e:
         logger.error(f"Failed to remove transport: {e}")
-        _bot_module._dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ Failed to remove transport."))
+        _dc_reply_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ Failed to remove transport."))
 
 
 @dc_cli.on(events.NewMessage(command="/donate"))
@@ -458,7 +495,7 @@ def dc_donate_command(bot, accid, event):
         "🚀 Tribute: https://web.tribute.tg/d/IWb (🇷🇺 russian cards, SBP, high commissions)\n\n"
         "Thank you! 🙏"
     )
-    _bot_module._dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text=support_msg))
+    _dc_reply_with_stats(bot, accid, msg.chat_id, MsgData(text=support_msg))
 
 
 @dc_cli.on(events.NewMessage(command="/channeladd"))
@@ -473,16 +510,16 @@ def dc_channeladd_command(bot, accid, event):
     if not _bot_module._is_dc_admin(bot, accid, msg.from_id):
         creator_fp = _bot_module._dc_subadmin_fp(bot, accid, msg.from_id)
         if not creator_fp:
-            _bot_module._dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ Only the bot administrator or a sub-admin can manage channels."))
+            _dc_reply_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ Only the bot administrator or a sub-admin can manage channels."))
             return
 
     if not payload:
-        _bot_module._dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="Usage: /channeladd @username or t.me link"))
+        _dc_reply_with_stats(bot, accid, msg.chat_id, MsgData(text="Usage: /channeladd @username or t.me link"))
         return
 
     # Use run_coroutine_threadsafe since dc_cli hooks might run in a separate thread
     async def run_add():
-        status_id = await asyncio.to_thread(_bot_module._dc_send_msg_with_stats, bot, accid, msg.chat_id, MsgData(text="⏳ Processing channel bridge..."))
+        status_id = await asyncio.to_thread(_dc_reply_with_stats, bot, accid, msg.chat_id, MsgData(text="⏳ Processing channel bridge..."))
         created_channel = {}
         result = await _add_channel_bridge(payload, creator_dc_fp=creator_fp, created_channel=created_channel)
         # Convert HTML response to Markdown for DC
@@ -492,15 +529,15 @@ def dc_channeladd_command(bot, accid, event):
                 private_chat_id = await asyncio.to_thread(bot.rpc.create_chat_by_contact_id, accid, msg.from_id)
                 if not private_chat_id or not await asyncio.to_thread(_bot_module._is_private_chat, bot, accid, private_chat_id):
                     raise ValueError("Private chat unavailable")
-                sent = await asyncio.to_thread(_bot_module._dc_send_msg_with_stats, bot, accid, private_chat_id, MsgData(text=result_md))
+                sent = await asyncio.to_thread(_dc_reply_with_stats, bot, accid, private_chat_id, MsgData(text=result_md))
                 if not sent:
                     raise ValueError("Private message could not be sent")
                 reply = "✔️ Channel bridged. The invite link was sent privately."
             except Exception:
                 reply = "✔️ Channel bridged, but the invite could not be sent. Ask in a private chat with the bot."
-            await asyncio.to_thread(_bot_module._dc_send_msg_with_stats, bot, accid, msg.chat_id, MsgData(text=reply))
+            await asyncio.to_thread(_dc_reply_with_stats, bot, accid, msg.chat_id, MsgData(text=reply))
             return
-        await asyncio.to_thread(_bot_module._dc_send_msg_with_stats, bot, accid, msg.chat_id, MsgData(text=result_md))
+        await asyncio.to_thread(_dc_reply_with_stats, bot, accid, msg.chat_id, MsgData(text=result_md))
     
     if _bot_module.main_loop:
         asyncio.run_coroutine_threadsafe(run_add(), _bot_module.main_loop)
@@ -520,30 +557,30 @@ def dc_channelremove_command(bot, accid, event):
     if not _bot_module._is_dc_admin(bot, accid, msg.from_id):
         sub_fp = _bot_module._dc_subadmin_fp(bot, accid, msg.from_id)
         if not sub_fp:
-            _bot_module._dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ Only the bot administrator or a sub-admin can manage channels."))
+            _dc_reply_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ Only the bot administrator or a sub-admin can manage channels."))
             return
 
     if not payload:
-        _bot_module._dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="Usage: /channelremove N (channel number)"))
+        _dc_reply_with_stats(bot, accid, msg.chat_id, MsgData(text="Usage: /channelremove N (channel number)"))
         return
 
     try:
         channel_id = int(payload)
         ch = database.get_channel_by_id(channel_id)
         if not ch:
-             _bot_module._dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text=f"❌ Channel #{channel_id} not found."))
+             _dc_reply_with_stats(bot, accid, msg.chat_id, MsgData(text=f"❌ Channel #{channel_id} not found."))
              return
         if sub_fp and database.get_channel_dc_creator(channel_id) != sub_fp:
-             _bot_module._dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ Sub-admins can only remove channels they added."))
+             _dc_reply_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ Sub-admins can only remove channels they added."))
              return
 
         tg_channel_id = _notify_and_remove_channel_bridge(ch)
         if tg_channel_id:
-             _bot_module._dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text=f"✅ Channel bridge #{channel_id} removed."))
+             _dc_reply_with_stats(bot, accid, msg.chat_id, MsgData(text=f"✅ Channel bridge #{channel_id} removed."))
         else:
-             _bot_module._dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text=f"❌ Failed to remove channel #{channel_id}."))
+             _dc_reply_with_stats(bot, accid, msg.chat_id, MsgData(text=f"❌ Failed to remove channel #{channel_id}."))
     except ValueError:
-        _bot_module._dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ Invalid channel number."))
+        _dc_reply_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ Invalid channel number."))
 
 
 @dc_cli.on(events.NewMessage(command="/botsend"))
@@ -554,19 +591,19 @@ def dc_botsend_command(bot, accid, event):
     payload = event.payload.strip()
 
     if not _bot_module._is_dc_admin(bot, accid, msg.from_id):
-        _bot_module._dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ Only the bot administrator can use /botsend."))
+        _dc_reply_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ Only the bot administrator can use /botsend."))
         return
 
     parts = payload.split(maxsplit=1)
     if len(parts) < 2:
-        _bot_module._dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="Usage: /botsend @bot_username <message> or /botsend <channel_id> <message>"))
+        _dc_reply_with_stats(bot, accid, msg.chat_id, MsgData(text="Usage: /botsend @bot_username <message> or /botsend <channel_id> <message>"))
         return
 
     target, cmd_text = parts[0], parts[1]
 
     async def run_botsend():
         res = await _send_bot_message(target, cmd_text)
-        await asyncio.to_thread(_bot_module._dc_send_msg_with_stats, bot, accid, msg.chat_id, MsgData(text=to_dc_markdown(res)))
+        await asyncio.to_thread(_dc_reply_with_stats, bot, accid, msg.chat_id, MsgData(text=to_dc_markdown(res)))
 
     if _bot_module.main_loop:
         asyncio.run_coroutine_threadsafe(run_botsend(), _bot_module.main_loop)
@@ -580,13 +617,13 @@ def dc_filters_command(bot, accid, event):
     import bot as _bot_module
     msg = event.msg
     if not _bot_module._is_dc_admin(bot, accid, msg.from_id):
-        _bot_module._dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ Only the bot administrator can manage filters."))
+        _dc_reply_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ Only the bot administrator can manage filters."))
         return
 
     filters = database.get_all_filters()
     bots = database.get_filtered_bots()
     if not filters and not bots:
-        _bot_module._dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="📋 **Message Filters**\nNo message or bot filters configured.\n\nTo add a filter:\n`/filteradd <word or phrase>`\n`/filterbot <name, e-mail or fingerprint>` (or send a contact card with the caption /filterbot)"))
+        _dc_reply_with_stats(bot, accid, msg.chat_id, MsgData(text="📋 **Message Filters**\nNo message or bot filters configured.\n\nTo add a filter:\n`/filteradd <word or phrase>`\n`/filterbot <name, e-mail or fingerprint>` (or send a contact card with the caption /filterbot)"))
         return
 
     lines = []
@@ -605,7 +642,7 @@ def dc_filters_command(bot, accid, event):
         lines.append("To remove: `/filterbotdel <name, e-mail or the end of the fingerprint>`")
     else:
         lines.append("\nTo filter a bot: `/filterbot <name, e-mail or fingerprint>`")
-    _bot_module._dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="\n".join(lines)))
+    _dc_reply_with_stats(bot, accid, msg.chat_id, MsgData(text="\n".join(lines)))
 
 
 def _format_filtered_bot_line(email: str, fp: str, name: str) -> str:
@@ -650,7 +687,7 @@ def dc_filterbot_command(bot, accid, event):
     import bot as _bot_module
     msg = event.msg
     chat_id = msg.chat_id
-    send = lambda text: _bot_module._dc_send_msg_with_stats(bot, accid, chat_id, MsgData(text=text))
+    send = lambda text: _dc_reply_with_stats(bot, accid, chat_id, MsgData(text=text))
     if not _bot_module._is_dc_admin(bot, accid, msg.from_id):
         send("❌ Only the bot administrator can manage filters.")
         return
@@ -701,7 +738,7 @@ def dc_filterbotdel_command(bot, accid, event):
     import bot as _bot_module
     msg = event.msg
     chat_id = msg.chat_id
-    send = lambda text: _bot_module._dc_send_msg_with_stats(bot, accid, chat_id, MsgData(text=text))
+    send = lambda text: _dc_reply_with_stats(bot, accid, chat_id, MsgData(text=text))
     if not _bot_module._is_dc_admin(bot, accid, msg.from_id):
         send("❌ Only the bot administrator can manage filters.")
         return
@@ -723,21 +760,21 @@ def dc_filteradd_command(bot, accid, event):
     msg = event.msg
     payload = event.payload.strip()
     if not _bot_module._is_dc_admin(bot, accid, msg.from_id):
-        _bot_module._dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ Only the bot administrator can manage filters."))
+        _dc_reply_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ Only the bot administrator can manage filters."))
         return
 
     if not payload:
-        _bot_module._dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="Usage: `/filteradd <word or phrase>`\nExample: `/filteradd #реклама`"))
+        _dc_reply_with_stats(bot, accid, msg.chat_id, MsgData(text="Usage: `/filteradd <word or phrase>`\nExample: `/filteradd #реклама`"))
         return
 
     row_id = database.add_filter(payload)
     if row_id is not None:
         _reload_filter_cache()
         clean = payload.strip().strip('"\'')
-        _bot_module._dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text=f"✅ Filter added (#{row_id}): `{clean}`"))
+        _dc_reply_with_stats(bot, accid, msg.chat_id, MsgData(text=f"✅ Filter added (#{row_id}): `{clean}`"))
     else:
         clean = payload.strip().strip('"\'')
-        _bot_module._dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text=f"⚠️ Filter `{clean}` already exists or is invalid."))
+        _dc_reply_with_stats(bot, accid, msg.chat_id, MsgData(text=f"⚠️ Filter `{clean}` already exists or is invalid."))
 
 
 @dc_cli.on(events.NewMessage(command="/filterdel"))
@@ -748,19 +785,19 @@ def dc_filterdel_command(bot, accid, event):
     msg = event.msg
     payload = event.payload.strip()
     if not _bot_module._is_dc_admin(bot, accid, msg.from_id):
-        _bot_module._dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ Only the bot administrator can manage filters."))
+        _dc_reply_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ Only the bot administrator can manage filters."))
         return
 
     if not payload:
-        _bot_module._dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="Usage: `/filterdel <number or phrase>`\nExample: `/filterdel 1` or `/filterdel #реклама`"))
+        _dc_reply_with_stats(bot, accid, msg.chat_id, MsgData(text="Usage: `/filterdel <number or phrase>`\nExample: `/filterdel 1` or `/filterdel #реклама`"))
         return
 
     success, deleted_pattern = database.remove_filter(payload)
     if success:
         _reload_filter_cache()
-        _bot_module._dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text=f"✅ Filter `{deleted_pattern}` removed."))
+        _dc_reply_with_stats(bot, accid, msg.chat_id, MsgData(text=f"✅ Filter `{deleted_pattern}` removed."))
     else:
-        _bot_module._dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text=f"❌ Filter `{payload}` not found."))
+        _dc_reply_with_stats(bot, accid, msg.chat_id, MsgData(text=f"❌ Filter `{payload}` not found."))
 
 
 @dc_cli.on(events.NewMessage(command="/bridge"))
@@ -772,20 +809,22 @@ def bridge_command(bot, accid, event):
 
     # Check if it's a group chat
     chat_info = bot.rpc.get_basic_chat_info(accid, chat_id)
-    if chat_info.get("type") == 1:
-        _bot_module._dc_send_msg_with_stats(bot, accid, chat_id, MsgData(text="❌ You must send that command in a Delta Chat group, not here."))
+    if _parse_chat_info_is_private(chat_info):
+        _dc_reply_with_stats(bot, accid, chat_id, MsgData(text="❌ You must send that command in a Delta Chat group, not here."))
         return
 
-    # Admin check: if a global admin is set, only they and DC sub-admins can manage bridges
+    # Admin check: once the bot has an owner (a DC key or address, or a Telegram owner), only the
+    # owner and DC sub-admins can manage bridges. The "first contact of the group" fallback is
+    # only for a bot nobody owns yet.
     creator_fp = None
     is_owner_caller = False
-    if database.get_config("admin_dc_fingerprint") or database.get_config("admin_dc_email"):
+    if _bot_has_owner():
         if _bot_module._is_dc_admin(bot, accid, msg.from_id):
             is_owner_caller = True
         else:
             creator_fp = _bot_module._dc_subadmin_fp(bot, accid, msg.from_id)
             if not creator_fp:
-                _bot_module._dc_send_msg_with_stats(bot, accid, chat_id, MsgData(text="❌ Only the configured bot administrator or a sub-admin can use /bridge."))
+                _dc_reply_with_stats(bot, accid, chat_id, MsgData(text="❌ Only the configured bot administrator or a sub-admin can use /bridge."))
                 return
     else:
         # Fallback to group creator check
@@ -794,11 +833,11 @@ def bridge_command(bot, accid, event):
             # In Delta Chat, the first contact in the list is the group creator/admin
             # Also check if the sender is the bot owner (contact ID 1 = self)
             if msg.from_id not in contacts[:1] and msg.from_id != 1:
-                _bot_module._dc_send_msg_with_stats(bot, accid, chat_id, MsgData(text="❌ Only group admins can use /bridge. (Or set a global admin via /initadmin)"))
+                _dc_reply_with_stats(bot, accid, chat_id, MsgData(text="❌ Only group admins can use /bridge. (Or set a global admin via /initadmin)"))
                 return
         except Exception as e:
             logger.warning(f"Could not verify DC chat contacts for /bridge: {e}")
-            _bot_module._dc_send_msg_with_stats(bot, accid, chat_id, MsgData(text="❌ Could not verify group administrator status."))
+            _dc_reply_with_stats(bot, accid, chat_id, MsgData(text="❌ Could not verify group administrator status."))
             return
 
     try:
@@ -807,18 +846,18 @@ def bridge_command(bot, accid, event):
             raise ValueError()
         tg_chat_id = int(payload)
     except ValueError:
-        _bot_module._dc_send_msg_with_stats(bot, accid, chat_id, MsgData(text="❌ You must provide the Telegram chat ID. Example: /bridge -123456789"))
+        _dc_reply_with_stats(bot, accid, chat_id, MsgData(text="❌ You must provide the Telegram chat ID. Example: /bridge -123456789"))
         return
 
     # Only the owner may add a second Delta Chat group to a Telegram group that is already bridged
     if not is_owner_caller and database.get_dc_chats(tg_chat_id):
-        _bot_module._dc_send_msg_with_stats(bot, accid, chat_id, MsgData(text="❌ That Telegram group is already bridged. Ask the bot owner to add another Delta Chat group to it."))
+        _dc_reply_with_stats(bot, accid, chat_id, MsgData(text="❌ That Telegram group is already bridged. Ask the bot owner to add another Delta Chat group to it."))
         return
 
     if database.add_bridge(chat_id, tg_chat_id, created_by_dc_fp=creator_fp):
-        _bot_module._dc_send_msg_with_stats(bot, accid, chat_id, MsgData(text=f"✔️ Bridged with Telegram group {tg_chat_id}."))
+        _dc_reply_with_stats(bot, accid, chat_id, MsgData(text=f"✔️ Bridged with Telegram group {tg_chat_id}."))
     else:
-        _bot_module._dc_send_msg_with_stats(bot, accid, chat_id, MsgData(text="❌ This chat is already bridged."))
+        _dc_reply_with_stats(bot, accid, chat_id, MsgData(text="❌ This chat is already bridged."))
 
 
 @dc_cli.on(events.NewMessage(command="/unbridge"))
@@ -830,30 +869,30 @@ def unbridge_command(bot, accid, event):
 
     # Check if it's a group chat
     chat_info = bot.rpc.get_basic_chat_info(accid, chat_id)
-    if chat_info.get("type") == 1:
-        _bot_module._dc_send_msg_with_stats(bot, accid, chat_id, MsgData(text="❌ You must send that command in a Delta Chat group, not here."))
+    if _parse_chat_info_is_private(chat_info):
+        _dc_reply_with_stats(bot, accid, chat_id, MsgData(text="❌ You must send that command in a Delta Chat group, not here."))
         return
 
     sub_fp = None
     # Admin check: the owner removes any bridge, a DC sub-admin only bridges they created
-    if database.get_config("admin_dc_fingerprint") or database.get_config("admin_dc_email"):
+    if _bot_has_owner():
         if not _bot_module._is_dc_admin(bot, accid, msg.from_id):
             sub_fp = _bot_module._dc_subadmin_fp(bot, accid, msg.from_id)
             if not sub_fp:
-                _bot_module._dc_send_msg_with_stats(bot, accid, chat_id, MsgData(text="❌ Only the configured bot administrator or a sub-admin can use /unbridge."))
+                _dc_reply_with_stats(bot, accid, chat_id, MsgData(text="❌ Only the configured bot administrator or a sub-admin can use /unbridge."))
                 return
             if not any(dc == chat_id for dc, tg in database.get_bridges_by_dc_creator(sub_fp)):
-                _bot_module._dc_send_msg_with_stats(bot, accid, chat_id, MsgData(text="❌ Sub-admins can only remove bridges they created."))
+                _dc_reply_with_stats(bot, accid, chat_id, MsgData(text="❌ Sub-admins can only remove bridges they created."))
                 return
     else:
         try:
             contacts = bot.rpc.get_chat_contacts(accid, chat_id)
             if msg.from_id not in contacts[:1] and msg.from_id != 1:
-                _bot_module._dc_send_msg_with_stats(bot, accid, chat_id, MsgData(text="❌ Only group admins can use /unbridge. (Or set a global admin via /initadmin)"))
+                _dc_reply_with_stats(bot, accid, chat_id, MsgData(text="❌ Only group admins can use /unbridge. (Or set a global admin via /initadmin)"))
                 return
         except Exception as e:
             logger.warning(f"Could not verify DC chat contacts for /unbridge: {e}")
-            _bot_module._dc_send_msg_with_stats(bot, accid, chat_id, MsgData(text="❌ Could not verify group administrator status."))
+            _dc_reply_with_stats(bot, accid, chat_id, MsgData(text="❌ Could not verify group administrator status."))
             return
 
     if sub_fp:
@@ -866,9 +905,9 @@ def unbridge_command(bot, accid, event):
         if _bot_module.main_loop:
             for tid in tg_chat_ids:
                 asyncio.run_coroutine_threadsafe(_userbot_leave_chat(tid), _bot_module.main_loop)
-        _bot_module._dc_send_msg_with_stats(bot, accid, chat_id, MsgData(text="✔️ Bridge removed."))
+        _dc_reply_with_stats(bot, accid, chat_id, MsgData(text="✔️ Bridge removed."))
     else:
-        _bot_module._dc_send_msg_with_stats(bot, accid, chat_id, MsgData(text="❌ This chat is not bridged."))
+        _dc_reply_with_stats(bot, accid, chat_id, MsgData(text="❌ This chat is not bridged."))
 
 
 def _dc_contact_key_fingerprints(bot, accid, email: str):
@@ -945,34 +984,34 @@ def dc_subadminadd_command(bot, accid, event):
     msg = event.msg
     chat_id = msg.chat_id
     if not _bot_module._is_private_chat(bot, accid, chat_id):
-        _bot_module._dc_send_msg_with_stats(bot, accid, chat_id, MsgData(text="❌ This command can only be used in a private chat with the bot."))
+        _dc_reply_with_stats(bot, accid, chat_id, MsgData(text="❌ This command can only be used in a private chat with the bot."))
         return
     if not _bot_module._is_dc_admin(bot, accid, msg.from_id):
-        _bot_module._dc_send_msg_with_stats(bot, accid, chat_id, MsgData(text="❌ Only the bot owner can manage sub-admins."))
+        _dc_reply_with_stats(bot, accid, chat_id, MsgData(text="❌ Only the bot owner can manage sub-admins."))
         return
     vcard_path = getattr(msg, "file", None)
     if vcard_path and str(vcard_path).lower().endswith(".vcf"):
         email, fps, name, err = _dc_vcard_key_fingerprints(bot, accid, str(vcard_path))
         if err:
-            _bot_module._dc_send_msg_with_stats(bot, accid, chat_id, MsgData(text=err))
+            _dc_reply_with_stats(bot, accid, chat_id, MsgData(text=err))
             return
     else:
         email = (event.payload or "").strip().lower()
         if "@" not in email or " " in email:
-            _bot_module._dc_send_msg_with_stats(bot, accid, chat_id, MsgData(text="Usage: /subadminadd user@example.org\n\nOr send the person's contact card with the caption /subadminadd. With an e-mail the person must write to the bot in a private chat first, so that the bot knows their key."))
+            _dc_reply_with_stats(bot, accid, chat_id, MsgData(text="Usage: /subadminadd user@example.org\n\nOr send the person's contact card with the caption /subadminadd. With an e-mail the person must write to the bot in a private chat first, so that the bot knows their key."))
             return
         fps, name = _dc_contact_key_fingerprints(bot, accid, email)
         if not fps:
-            _bot_module._dc_send_msg_with_stats(bot, accid, chat_id, MsgData(text=f"❌ No known key for {email}. Ask them to send the bot a message (e.g. /help) first, or send their contact card with the caption /subadminadd."))
+            _dc_reply_with_stats(bot, accid, chat_id, MsgData(text=f"❌ No known key for {email}. Ask them to send the bot a message (e.g. /help) first, or send their contact card with the caption /subadminadd."))
             return
     if not all(database.is_valid_dc_fingerprint(fp) for fp in fps):
-        _bot_module._dc_send_msg_with_stats(bot, accid, chat_id, MsgData(text=f"❌ Invalid key for {email}. Expected a 40- or 64-character hexadecimal fingerprint."))
+        _dc_reply_with_stats(bot, accid, chat_id, MsgData(text=f"❌ Invalid key for {email}. Expected a 40- or 64-character hexadecimal fingerprint."))
         return
     added = [fp for fp in fps if database.add_dc_subadmin(fp, email, name)]
     if added:
-        _bot_module._dc_send_msg_with_stats(bot, accid, chat_id, MsgData(text=f"✅ {email} is now a sub-admin ({len(added)} key{'s' if len(added) != 1 else ''}). They can use /bridge, /unbridge and /channeladd for their own groups and channels."))
+        _dc_reply_with_stats(bot, accid, chat_id, MsgData(text=f"✅ {email} is now a sub-admin ({len(added)} key{'s' if len(added) != 1 else ''}). They can use /bridge, /unbridge and /channeladd for their own groups and channels."))
     else:
-        _bot_module._dc_send_msg_with_stats(bot, accid, chat_id, MsgData(text=f"❌ {email} is already a sub-admin."))
+        _dc_reply_with_stats(bot, accid, chat_id, MsgData(text=f"❌ {email} is already a sub-admin."))
 
 
 @dc_cli.on(events.NewMessage(command="/subadminremove"))
@@ -982,19 +1021,19 @@ def dc_subadminremove_command(bot, accid, event):
     msg = event.msg
     chat_id = msg.chat_id
     if not _bot_module._is_private_chat(bot, accid, chat_id):
-        _bot_module._dc_send_msg_with_stats(bot, accid, chat_id, MsgData(text="❌ This command can only be used in a private chat with the bot."))
+        _dc_reply_with_stats(bot, accid, chat_id, MsgData(text="❌ This command can only be used in a private chat with the bot."))
         return
     if not _bot_module._is_dc_admin(bot, accid, msg.from_id):
-        _bot_module._dc_send_msg_with_stats(bot, accid, chat_id, MsgData(text="❌ Only the bot owner can manage sub-admins."))
+        _dc_reply_with_stats(bot, accid, chat_id, MsgData(text="❌ Only the bot owner can manage sub-admins."))
         return
     email = (event.payload or "").strip().lower()
     if not email:
-        _bot_module._dc_send_msg_with_stats(bot, accid, chat_id, MsgData(text="Usage: /subadminremove user@example.org or the last 8+ characters of the key shown in /subadmins"))
+        _dc_reply_with_stats(bot, accid, chat_id, MsgData(text="Usage: /subadminremove user@example.org or the last 8+ characters of the key shown in /subadmins"))
         return
     if database.remove_dc_subadmin(email):
-        _bot_module._dc_send_msg_with_stats(bot, accid, chat_id, MsgData(text=f"✅ {email} removed from sub-admins. Their existing bridges and channels stay."))
+        _dc_reply_with_stats(bot, accid, chat_id, MsgData(text=f"✅ {email} removed from sub-admins. Their existing bridges and channels stay."))
     else:
-        _bot_module._dc_send_msg_with_stats(bot, accid, chat_id, MsgData(text=f"❌ {email} is not a sub-admin."))
+        _dc_reply_with_stats(bot, accid, chat_id, MsgData(text=f"❌ {email} is not a sub-admin."))
 
 
 @dc_cli.on(events.NewMessage(command="/subadmins"))
@@ -1004,21 +1043,21 @@ def dc_subadmins_command(bot, accid, event):
     msg = event.msg
     chat_id = msg.chat_id
     if not _bot_module._is_private_chat(bot, accid, chat_id):
-        _bot_module._dc_send_msg_with_stats(bot, accid, chat_id, MsgData(text="❌ This command can only be used in a private chat with the bot."))
+        _dc_reply_with_stats(bot, accid, chat_id, MsgData(text="❌ This command can only be used in a private chat with the bot."))
         return
     if not _bot_module._is_dc_admin(bot, accid, msg.from_id):
-        _bot_module._dc_send_msg_with_stats(bot, accid, chat_id, MsgData(text="❌ Only the bot owner can view sub-admins."))
+        _dc_reply_with_stats(bot, accid, chat_id, MsgData(text="❌ Only the bot owner can view sub-admins."))
         return
     rows = database.get_dc_subadmins()
     if not rows:
-        _bot_module._dc_send_msg_with_stats(bot, accid, chat_id, MsgData(text="👥 No sub-admins. Use /subadminadd user@example.org to add one."))
+        _dc_reply_with_stats(bot, accid, chat_id, MsgData(text="👥 No sub-admins. Use /subadminadd user@example.org to add one."))
         return
     lines = [f"👥 Sub-admins ({len(rows)})\n"]
     for email, fp, name in rows:
         label = name or email
         addr = f" ({email})" if name else ""
         lines.append(f"• {label} …{fp[-8:]}{addr}")
-    _bot_module._dc_send_msg_with_stats(bot, accid, chat_id, MsgData(text="\n".join(lines)))
+    _dc_reply_with_stats(bot, accid, chat_id, MsgData(text="\n".join(lines)))
 
 
 @dc_cli.on(events.NewMessage(command="/cleanup"))
@@ -1028,7 +1067,7 @@ def dc_cleanup_command(bot, accid, event):
     msg = event.msg
     chat_id = msg.chat_id
     if not _bot_module._is_dc_admin(bot, accid, msg.from_id):
-        _bot_module._dc_send_msg_with_stats(bot, accid, chat_id, MsgData(text="❌ Only the bot administrator can use /cleanup."))
+        _dc_reply_with_stats(bot, accid, chat_id, MsgData(text="❌ Only the bot administrator can use /cleanup."))
         return
 
     if _bot_module.main_loop and _bot_module.main_loop.is_running():
@@ -1050,14 +1089,14 @@ def dc_cleanup_command(bot, accid, event):
                     f"• Empty DC chats deleted: {stats['dc_chats_deleted']}\n\n"
                     f"Total items cleaned: {total_removed}"
                 )
-                await asyncio.to_thread(_bot_module._dc_send_msg_with_stats, bot, accid, chat_id, MsgData(text=res_text))
+                await asyncio.to_thread(_dc_reply_with_stats, bot, accid, chat_id, MsgData(text=res_text))
             except Exception as e:
                 logger.error(f"DC manual cleanup failed: {e}")
-                await asyncio.to_thread(_bot_module._dc_send_msg_with_stats, bot, accid, chat_id, MsgData(text=f"❌ Cleanup failed: {e}"))
+                await asyncio.to_thread(_dc_reply_with_stats, bot, accid, chat_id, MsgData(text=f"❌ Cleanup failed: {e}"))
 
         asyncio.run_coroutine_threadsafe(_do_cleanup(), _bot_module.main_loop)
     else:
-        _bot_module._dc_send_msg_with_stats(bot, accid, chat_id, MsgData(text="❌ Main event loop is not ready."))
+        _dc_reply_with_stats(bot, accid, chat_id, MsgData(text="❌ Main event loop is not ready."))
 
 
 @dc_cli.on(events.NewMessage(command="/locupdate"))
@@ -1069,12 +1108,12 @@ def locupdate_command(bot, accid, event):
 
     # Check if this is a reply to another message
     if not hasattr(msg, 'quote') or not msg.quote:
-        _bot_module._dc_send_msg_with_stats(bot, accid, chat_id, MsgData(text="❌ Please reply to a Live Location message with /locupdate."))
+        _dc_reply_with_stats(bot, accid, chat_id, MsgData(text="❌ Please reply to a Live Location message with /locupdate."))
         return
 
     quote_msg_id = msg.quote.get('message_id') if isinstance(msg.quote, dict) else None
     if not quote_msg_id:
-        _bot_module._dc_send_msg_with_stats(bot, accid, chat_id, MsgData(text="❌ Please reply to a Live Location message with /locupdate."))
+        _dc_reply_with_stats(bot, accid, chat_id, MsgData(text="❌ Please reply to a Live Location message with /locupdate."))
         return
 
     # Check group chat mappings
@@ -1087,14 +1126,14 @@ def locupdate_command(bot, accid, event):
             location = get_live_location(tg_chat_id, tg_msg_id) if tg_msg_id else None
             if location is not None:
                 lat, lon = location
-                _bot_module._dc_send_msg_with_stats(bot, accid, chat_id, MsgData(text=f"📍 Updated Location: https://maps.google.com/?q={lat},{lon}", quoted_message_id=quote_msg_id))
+                _dc_reply_with_stats(bot, accid, chat_id, MsgData(text=f"📍 Updated Location: https://maps.google.com/?q={lat},{lon}", quoted_message_id=quote_msg_id))
                 found = True
                 break
                 
     if not found:
         # Check channel mapping if needed (very rare case for locupdate but just in case)
         # We don't track channel reverse mapping in memory easily here, so we just return not found.
-        _bot_module._dc_send_msg_with_stats(bot, accid, chat_id, MsgData(text="❌ No active live location found for this message. It may have expired or not be a live location.", quoted_message_id=msg.id))
+        _dc_reply_with_stats(bot, accid, chat_id, MsgData(text="❌ No active live location found for this message. It may have expired or not be a live location.", quoted_message_id=msg.id))
 
 
 @dc_cli.on(events.NewMessage(command="/userbotsync"))
@@ -1103,13 +1142,13 @@ def dc_userbotsync_command(bot, accid, event):
     import bot as _bot_module
     msg = event.msg
     if not _bot_module._is_dc_admin(bot, accid, msg.from_id):
-        _bot_module._dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ Only the bot administrator can trigger synchronization."))
+        _dc_reply_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ Only the bot administrator can trigger synchronization."))
         return
 
     async def run_sync():
-        await asyncio.to_thread(_bot_module._dc_send_msg_with_stats, bot, accid, msg.chat_id, MsgData(text="⏳ Starting Userbot synchronization..."))
+        await asyncio.to_thread(_dc_reply_with_stats, bot, accid, msg.chat_id, MsgData(text="⏳ Starting Userbot synchronization..."))
         await sync_userbot_channels(force=True)
-        await asyncio.to_thread(_bot_module._dc_send_msg_with_stats, bot, accid, msg.chat_id, MsgData(text="✅ Userbot synchronization completed (subscriber counts updated)."))
+        await asyncio.to_thread(_dc_reply_with_stats, bot, accid, msg.chat_id, MsgData(text="✅ Userbot synchronization completed (subscriber counts updated)."))
     
     if _bot_module.main_loop:
         asyncio.run_coroutine_threadsafe(run_sync(), _bot_module.main_loop)
@@ -1123,13 +1162,13 @@ def dc_userbotjoin_command(bot, accid, event):
     import bot as _bot_module
     msg = event.msg
     if not _bot_module._is_dc_admin(bot, accid, msg.from_id):
-        _bot_module._dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ Only the bot administrator can use this command."))
+        _dc_reply_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ Only the bot administrator can use this command."))
         return
 
     text = msg.text.strip()
     parts = text.split(None, 1)
     if len(parts) < 2:
-        _bot_module._dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(
+        _dc_reply_with_stats(bot, accid, msg.chat_id, MsgData(
             text="/userbotjoin <link>\n\n"
                  "Examples:\n"
                  "• /userbotjoin https://t.me/+AbCdEfGhIjK\n"
@@ -1144,10 +1183,10 @@ def dc_userbotjoin_command(bot, accid, event):
         import re
 
         if not (_bot_module.userbot_client and _bot_module.userbot_client.is_connected()):
-            await asyncio.to_thread(_bot_module._dc_send_msg_with_stats, bot, accid, msg.chat_id, MsgData(text="❌ Userbot is not connected."))
+            await asyncio.to_thread(_dc_reply_with_stats, bot, accid, msg.chat_id, MsgData(text="❌ Userbot is not connected."))
             return
 
-        await asyncio.to_thread(_bot_module._dc_send_msg_with_stats, bot, accid, msg.chat_id, MsgData(text=f"⏳ Attempting to join via Userbot: {link}..."))
+        await asyncio.to_thread(_dc_reply_with_stats, bot, accid, msg.chat_id, MsgData(text=f"⏳ Attempting to join via Userbot: {link}..."))
 
         try:
             joined_entity = None
@@ -1165,7 +1204,7 @@ def dc_userbotjoin_command(bot, accid, event):
 
             if invite_hash:
                 if not ImportChatInviteRequest:
-                    await asyncio.to_thread(_bot_module._dc_send_msg_with_stats, bot, accid, msg.chat_id, MsgData(text="❌ Telethon not properly installed."))
+                    await asyncio.to_thread(_dc_reply_with_stats, bot, accid, msg.chat_id, MsgData(text="❌ Telethon not properly installed."))
                     return
 
                 try:
@@ -1231,13 +1270,13 @@ def dc_userbotjoin_command(bot, accid, event):
                             matched_channel.get('tg_channel_username', ''),
                             tg_channel_id
                         )
-                    await asyncio.to_thread(_bot_module._dc_send_msg_with_stats, bot, accid, msg.chat_id, MsgData(
+                    await asyncio.to_thread(_dc_reply_with_stats, bot, accid, msg.chat_id, MsgData(
                         text=f"✅ Userbot joined *{joined_title}* (ID: {tg_channel_id}).\n"
                              f"Invite link saved for future syncs.\n\n"
                              f"Matched to bridged channel #{matched_channel['id']}."
                     ))
                 else:
-                    await asyncio.to_thread(_bot_module._dc_send_msg_with_stats, bot, accid, msg.chat_id, MsgData(
+                    await asyncio.to_thread(_dc_reply_with_stats, bot, accid, msg.chat_id, MsgData(
                         text=f"✅ Userbot joined *{joined_title}* (ID: {tg_channel_id}).\n\n"
                              f"⚠️ This channel is not yet bridged."
                     ))
@@ -1249,11 +1288,11 @@ def dc_userbotjoin_command(bot, accid, event):
                 except Exception:
                     pass
             else:
-                await asyncio.to_thread(_bot_module._dc_send_msg_with_stats, bot, accid, msg.chat_id, MsgData(text="⚠️ Joined but could not determine channel details."))
+                await asyncio.to_thread(_dc_reply_with_stats, bot, accid, msg.chat_id, MsgData(text="⚠️ Joined but could not determine channel details."))
 
         except Exception as e:
             logger.error(f"DC userbotjoin failed for {link}: {e}")
-            await asyncio.to_thread(_bot_module._dc_send_msg_with_stats, bot, accid, msg.chat_id, MsgData(text=f"❌ Failed to join: {str(e)[:500]}"))
+            await asyncio.to_thread(_dc_reply_with_stats, bot, accid, msg.chat_id, MsgData(text=f"❌ Failed to join: {str(e)[:500]}"))
 
     if _bot_module.main_loop:
         asyncio.run_coroutine_threadsafe(do_join(), _bot_module.main_loop)
@@ -1270,16 +1309,16 @@ def dc_status_command(bot, accid, event):
 
     # Check if sender is admin
     if not _bot_module._is_dc_admin(bot, accid, msg.from_id):
-        _bot_module._dc_send_msg_with_stats(bot, accid, chat_id, MsgData(text="❌ Only the bot administrator can use /status."))
+        _dc_reply_with_stats(bot, accid, chat_id, MsgData(text="❌ Only the bot administrator can use /status."))
         return
 
     async def do_status():
         try:
             report = await generate_status_report(is_html=False, bot_ref=bot, accid=accid)
-            await asyncio.to_thread(_bot_module._dc_send_msg_with_stats, bot, accid, chat_id, MsgData(text=report))
+            await asyncio.to_thread(_dc_reply_with_stats, bot, accid, chat_id, MsgData(text=report))
         except Exception as e:
             logger.error(f"Error generating status report for DC: {e}")
-            await asyncio.to_thread(_bot_module._dc_send_msg_with_stats, bot, accid, chat_id, MsgData(text=f"❌ Error generating status report: {e}"))
+            await asyncio.to_thread(_dc_reply_with_stats, bot, accid, chat_id, MsgData(text=f"❌ Error generating status report: {e}"))
 
     if _bot_module.main_loop:
         asyncio.run_coroutine_threadsafe(do_status(), _bot_module.main_loop)
@@ -1297,7 +1336,7 @@ def dc_catchup_command(bot, accid, event):
 
     # Check if sender is admin
     if not _bot_module._is_dc_admin(bot, accid, msg.from_id):
-        _bot_module._dc_send_msg_with_stats(bot, accid, chat_id, MsgData(text="❌ Only the bot administrator can use /catchup."))
+        _dc_reply_with_stats(bot, accid, chat_id, MsgData(text="❌ Only the bot administrator can use /catchup."))
         return
 
     text = msg.text or ""
@@ -1307,10 +1346,10 @@ def dc_catchup_command(bot, accid, event):
     async def do_catchup():
         try:
             res_text = await run_channel_catchup(target, is_html=False)
-            await asyncio.to_thread(_bot_module._dc_send_msg_with_stats, bot, accid, chat_id, MsgData(text=res_text))
+            await asyncio.to_thread(_dc_reply_with_stats, bot, accid, chat_id, MsgData(text=res_text))
         except Exception as e:
             logger.error(f"Error during DC /catchup: {e}")
-            await asyncio.to_thread(_bot_module._dc_send_msg_with_stats, bot, accid, chat_id, MsgData(text=f"❌ Catchup error: {e}"))
+            await asyncio.to_thread(_dc_reply_with_stats, bot, accid, chat_id, MsgData(text=f"❌ Catchup error: {e}"))
 
     if _bot_module.main_loop:
         asyncio.run_coroutine_threadsafe(do_catchup(), _bot_module.main_loop)
@@ -1326,7 +1365,7 @@ def stats_command(bot, accid, event):
     chat_id = msg.chat_id
 
     chat_info = bot.rpc.get_basic_chat_info(accid, chat_id)
-    is_private = chat_info.get("type") == 1
+    is_private = _parse_chat_info_is_private(chat_info)
 
     if is_private:
         # In private chat: owner sees all bridges, a DC sub-admin only their own
@@ -1334,7 +1373,7 @@ def stats_command(bot, accid, event):
         if not _bot_module._is_dc_admin(bot, accid, msg.from_id):
             sub_fp = _bot_module._dc_subadmin_fp(bot, accid, msg.from_id)
             if not sub_fp:
-                _bot_module._dc_send_msg_with_stats(bot, accid, chat_id, MsgData(text="❌ Only the bot admin can view all stats."))
+                _dc_reply_with_stats(bot, accid, chat_id, MsgData(text="❌ Only the bot admin can view all stats."))
                 return
 
         bridges = database.get_all_bridges()
@@ -1342,7 +1381,7 @@ def stats_command(bot, accid, event):
             own = {tuple(p) for p in database.get_bridges_by_dc_creator(sub_fp)}
             bridges = [b for b in bridges if (b[0], b[1]) in own]
         if not bridges:
-            _bot_module._dc_send_msg_with_stats(bot, accid, chat_id, MsgData(text="📊 No bridges configured."))
+            _dc_reply_with_stats(bot, accid, chat_id, MsgData(text="📊 No bridges configured."))
             return
 
         lines = [f"📊 Bridge Statistics ({len(bridges)} bridge{'s' if len(bridges) != 1 else ''})\n"]
@@ -1357,12 +1396,12 @@ def stats_command(bot, accid, event):
             lines.append(f"• DC {dc_cid} ↔ TG {tg_cid} ({title}) — {m_count} 💬 {r_count} 🙂")
                 
         lines.append(f"\n⚙️ Rich Post Mode: **{database.get_rich_mode()}**")
-        _bot_module._dc_send_msg_with_stats(bot, accid, chat_id, MsgData(text="\n".join(lines)))
+        _dc_reply_with_stats(bot, accid, chat_id, MsgData(text="\n".join(lines)))
     else:
         # In group chat: show stats for this bridge only
         tg_chats = database.get_tg_chats(chat_id)
         if not tg_chats:
-            _bot_module._dc_send_msg_with_stats(bot, accid, chat_id, MsgData(text="📊 This group is not bridged."))
+            _dc_reply_with_stats(bot, accid, chat_id, MsgData(text="📊 This group is not bridged."))
             return
 
         lines = ["📊 Bridge Statistics\n"]
@@ -1377,7 +1416,7 @@ def stats_command(bot, accid, event):
             r_count = database.get_bridge_reaction_count(chat_id, tg_cid)
             lines.append(f"• TG Group {tg_cid} ({title}) — {m_count} 💬 {r_count} 🙂")
                 
-        _bot_module._dc_send_msg_with_stats(bot, accid, chat_id, MsgData(text="\n".join(lines)))
+        _dc_reply_with_stats(bot, accid, chat_id, MsgData(text="\n".join(lines)))
 
 
 @dc_cli.on(events.NewMessage(command="/channels"))
@@ -1394,7 +1433,7 @@ def channels_command_dc(bot, accid, event):
     payload = event.payload.strip().lower()
     if payload.startswith("sync") or payload.startswith("update") or payload.startswith("refresh"):
         if not is_admin:
-            _bot_module._dc_send_msg_with_stats(bot, accid, chat_id, MsgData(text="❌ Only administrators can sync channels."))
+            _dc_reply_with_stats(bot, accid, chat_id, MsgData(text="❌ Only administrators can sync channels."))
             return
         
         parts = payload.split()
@@ -1413,53 +1452,87 @@ def channels_command_dc(bot, accid, event):
     is_private_chat = False
     try:
         current_chat_info = bot.rpc.get_basic_chat_info(accid, chat_id)
-        is_private_chat = current_chat_info.get("type") == 1
+        is_private_chat = _parse_chat_info_is_private(current_chat_info)
     except Exception:
         pass
 
-    channels = database.get_all_channels()
     sub_fp = None if is_admin else (_bot_module._dc_subadmin_fp(bot, accid, msg.from_id) if is_private_chat else None)
     if is_admin and is_private_chat:
-        # Admin in private chat sees everything (including private channels)
+        view_key = "dc:all"          # the owner in a private chat sees everything (including private channels)
+    elif sub_fp:
+        view_key = f"dc:sub:{sub_fp}"  # a sub-admin: public channels plus the ones they added
+    else:
+        view_key = "dc:public"       # groups and everyone else: public channels (those with a username)
+
+    # The list is built once per 10 minutes per view and shared by every requester: it costs a
+    # database read and one RPC pass over the channels, which must not run per request.
+    text = get_cached_channels_text(view_key)
+    if text is None:
+        with _channels_build_lock:
+            text = get_cached_channels_text(view_key)
+            if text is None:
+                text = _build_dc_channels_text(bot, accid, view_key, sub_fp)
+                set_cached_channels_text(view_key, text)
+    _dc_reply_with_stats(bot, accid, chat_id, MsgData(text=text))
+
+
+_CHANNEL_STATS_TTL = 600
+_channels_build_lock = threading.Lock()
+_channel_dc_stats = {"at": 0.0, "by_dc_chat": {}}   # dc_chat_id -> (name or None, subscribers or "?")
+
+
+def _channel_dc_info(bot, accid, channels) -> dict:
+    """Names and subscriber counts of the channels' Delta Chat chats, refreshed at most every 10
+    minutes: one RPC pass (get_basic_chat_info + get_chat_contacts per channel, self contact read
+    once), shared by all views and requesters."""
+    now = time.monotonic()
+    cached = _channel_dc_stats["by_dc_chat"]
+    if cached and now - _channel_dc_stats["at"] < _CHANNEL_STATS_TTL and all(c["dc_chat_id"] in cached for c in channels):
+        return cached
+    try:
+        self_id = bot.rpc.get_contact(accid, 1).id
+    except Exception:
+        self_id = 1
+    info = {}
+    for ch in channels:
+        dc_cid = ch["dc_chat_id"]
+        try:
+            chat_info = bot.rpc.get_basic_chat_info(accid, dc_cid)
+            name = chat_info.get("name") if chat_info else None
+            contacts = bot.rpc.get_chat_contacts(accid, dc_cid)
+            subs = (len(contacts) - 1 if self_id in contacts else len(contacts)) if contacts else 0
+        except Exception:
+            name, subs = None, "?"
+        info[dc_cid] = (name, subs)
+    _channel_dc_stats["at"] = now
+    _channel_dc_stats["by_dc_chat"] = info
+    return info
+
+
+def _build_dc_channels_text(bot, accid, view_key, sub_fp) -> str:
+    channels = database.get_all_channels()
+    if view_key == "dc:all":
         display_channels = channels
     elif sub_fp:
-        # Sub-admin in private chat: public channels plus the ones they added
         display_channels = [c for c in channels if c.get('tg_channel_username') or database.get_channel_dc_creator(c['id']) == sub_fp]
     else:
-        # Groups or non-admins only see public channels (those with a username)
         display_channels = [c for c in channels if c.get('tg_channel_username')]
 
     if not display_channels:
-        _bot_module._dc_send_msg_with_stats(bot, accid, chat_id, MsgData(text="📺 No public channels are currently available."))
-        return
+        return "📺 No public channels are currently available."
 
-    lines = [f"📺 **{'All' if (is_admin and is_private_chat) else 'Public'} Channels:**\n"]
+    counts = database.get_bridge_message_counts()
+    dc_info = _channel_dc_info(bot, accid, channels)
+
+    lines = [f"📺 **{'All' if view_key == 'dc:all' else 'Public'} Channels:**\n"]
     for ch in display_channels:
         dc_cid = ch['dc_chat_id']
         tg_username = ch.get('tg_channel_username')
         tg_id = ch.get('tg_channel_id', 0)
-        
-        # Get counts
-        r_count = ch.get('reactions_count', 0)
-        m_count = database.get_bridge_message_count(dc_cid, tg_id)
+        m_count = counts.get((dc_cid, tg_id), 0)
         tg_sub_count = ch.get('tg_participants_count', 0)
-        
-        title = ch.get('title') or "Unknown Channel"
-        try:
-            chat_info = bot.rpc.get_basic_chat_info(accid, dc_cid)
-            if chat_info and chat_info.get("name"):
-                title = chat_info.get("name")
-            contacts = bot.rpc.get_chat_contacts(accid, dc_cid)
-            if contacts:
-                try:
-                    self_id = bot.rpc.get_contact(accid, 1).id
-                except Exception:
-                    self_id = 1
-                dc_sub_count = len(contacts) - 1 if self_id in contacts else len(contacts)
-            else:
-                dc_sub_count = 0
-        except Exception:
-            dc_sub_count = "?"
+        name, dc_sub_count = dc_info.get(dc_cid, (None, "?"))
+        title = name or ch.get('title') or "Unknown Channel"
 
         disp_title = (title[:37] + "...") if len(title) > 40 else title
         # Format: /channel22 — [42 секунды](https://t.me/ftsec) — 👤 19,373 TG / 2 DC — 💬 118
@@ -1468,11 +1541,10 @@ def channels_command_dc(bot, accid, event):
         else:
             title_display = f"{disp_title} (ID: {tg_id})"
         stats_str = f"👤 {tg_sub_count:,} TG / {dc_sub_count} DC — 💬 {m_count}"
-        line = f"/channel{ch['id']} — {title_display} — {stats_str}"
-        lines.append(line)
-    
+        lines.append(f"/channel{ch['id']} — {title_display} — {stats_str}")
+
     lines.append("\nClick a /channelN command for link or /channelNqr for QR code.")
-    _bot_module._dc_send_msg_with_stats(bot, accid, chat_id, MsgData(text="\n".join(lines)))
+    return "\n".join(lines)
 
 
 @dc_cli.on(events.NewMessage(command="/channelssync"))
@@ -1486,7 +1558,7 @@ def channelssync_command_dc(bot, accid, event):
     # Check if requester is admin
     is_admin = _bot_module._is_dc_admin(bot, accid, msg.from_id)
     if not is_admin:
-        _bot_module._dc_send_msg_with_stats(bot, accid, chat_id, MsgData(text="❌ Only administrators can sync channels."))
+        _dc_reply_with_stats(bot, accid, chat_id, MsgData(text="❌ Only administrators can sync channels."))
         return
 
     payload = event.payload.strip()

@@ -9,6 +9,12 @@ export GIT_TERMINAL_PROMPT=0
 # only what was explicitly released reaches the server. In .env.local:
 #   UPDATE_REF=v2.30.0   stay on that release (roll back; empty = newest again)
 #   UPDATE_REF=master    follow a branch instead, as before releases
+#   VERIFY_TAGS=1        deploy only a release whose signature checks out (git verify-tag; a
+#                        branch target is checked with git verify-commit). Without it anyone who
+#                        can push a vX.Y.Z tag to GitHub or to the mirror gets code run here.
+#   ALLOWED_SIGNERS=/path/allowed_signers   for SSH-signed tags (git config gpg.format ssh):
+#                        the file listing the keys that may sign releases. GPG-signed tags are
+#                        checked against the deploy user's own keyring.
 # A tag that was moved on the remote makes the fetch fail ("would clobber
 # existing tag"): released versions do not change, so check before deleting
 # the local tag.
@@ -86,6 +92,19 @@ if [ "$LOCAL" != "$REMOTE" ] || [ "$FORCE" = true ]; then
     if [ "$FORCE" = true ]; then
         echo "🔄 Force update requested."
     else
+        if [ "$VERIFY_TAGS" = "1" ]; then
+            # The same check whichever remote the release came from
+            case "$TARGET" in
+                refs/tags/*) VERIFY_CMD=(verify-tag "$TARGET") ;;
+                *) VERIFY_CMD=(verify-commit "$REMOTE") ;;
+            esac
+            if [ -n "$ALLOWED_SIGNERS" ]; then
+                git -c "gpg.ssh.allowedSignersFile=$ALLOWED_SIGNERS" "${VERIFY_CMD[@]}" >/dev/null 2>&1 || fail "Signature check failed for $WHAT: not deploying."
+            else
+                git "${VERIFY_CMD[@]}" >/dev/null 2>&1 || fail "Signature check failed for $WHAT: not deploying."
+            fi
+            echo "🔏 Signature of $WHAT verified."
+        fi
         echo "🆕 Deploying $WHAT..."
         git reset --hard "$REMOTE"
     fi

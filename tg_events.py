@@ -17,12 +17,14 @@ extraction was set up to enable (see caching.py).
 """
 import asyncio
 import html
+import functools
 import logging
 import os
 import random
 import re
 import tempfile
 import time
+import weakref
 from typing import Optional
 
 import database
@@ -45,6 +47,8 @@ from security import (
     _register_bot_initiated_delete,
     _consume_bot_initiated_delete,
     _wait_for_global_dc_rate_limit,
+    PRIORITY_CHANNEL,
+    owner_notice_allowed,
     track_dc_outgoing,
     _edit_timestamps,
 )
@@ -386,6 +390,32 @@ async def _send_bot_message(target: str, message_text: str) -> str:
         return "❌ Failed to deliver message to bot. Please check bot username and try again."
 
 
+# Updates are handled concurrently (TG_CONCURRENT_UPDATES), but the messages of one chat must reach
+# Delta Chat in the order they were sent: this serializes the handlers that relay chat content,
+# one lock per chat. A slow download in one chat then holds back only that chat.
+_chat_update_locks = weakref.WeakKeyDictionary()   # event loop -> {chat id: asyncio.Lock}
+
+
+def _per_chat_serial(func):
+    @functools.wraps(func)
+    async def wrapper(update, context):
+        chat = getattr(update, "effective_chat", None)
+        chat_id = getattr(chat, "id", None)
+        if chat_id is None:
+            return await func(update, context)
+        locks = _chat_update_locks.setdefault(asyncio.get_running_loop(), {})
+        lock = locks.get(chat_id)
+        if lock is None:
+            if len(locks) > 2000:
+                for k in [k for k, l in locks.items() if not l.locked()]:
+                    del locks[k]
+            lock = locks[chat_id] = asyncio.Lock()
+        async with lock:
+            return await func(update, context)
+    return wrapper
+
+
+@_per_chat_serial
 async def handle_tg_channel_post(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Relay Telegram channel posts to corresponding DC broadcast channels."""
     import bot as _bot_module
@@ -664,6 +694,7 @@ async def handle_tg_channel_post(update: Update, context: ContextTypes.DEFAULT_T
                 msg_data.filename = file_name
             if dc_viewtype:
                 msg_data.viewtype = dc_viewtype
+        await _wait_for_global_dc_rate_limit(PRIORITY_CHANNEL)
         dc_msg_id = await asyncio.to_thread(_bot_module.dc_bot_instance.rpc.send_msg, _bot_module.dc_accid, dc_chat_id, msg_data)
         if dc_msg_id:
             c_hash = _get_content_hash(post)
@@ -685,6 +716,7 @@ async def handle_tg_channel_post(update: Update, context: ContextTypes.DEFAULT_T
                         try:
                             sub_cap = f"📷 [{idx + 1}/{len(rich_post.image_urls)}] {rich_post.author_name or tg_username}\n🔗 t.me/{tg_username}/{post.message_id}"
                             sub_data = MsgData(text=sub_cap, file=sub_img_path)
+                            await _wait_for_global_dc_rate_limit(PRIORITY_CHANNEL)
                             await asyncio.to_thread(_bot_module.dc_bot_instance.rpc.send_msg, _bot_module.dc_accid, dc_chat_id, sub_data)
                         except Exception as sub_err:
                             logger.warning(f"Failed to send follow-up image {idx+1} for post {post.message_id}: {sub_err}")
@@ -707,6 +739,7 @@ async def handle_tg_channel_post(update: Update, context: ContextTypes.DEFAULT_T
                 pass
 
 
+@_per_chat_serial
 async def handle_tg_edited_channel_post(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Relay edited Telegram channel posts to DC broadcast with [Edited] prefix."""
     import bot as _bot_module
@@ -761,6 +794,7 @@ async def handle_tg_edited_channel_post(update: Update, context: ContextTypes.DE
                         msg_data = MsgData(text=final_text)
                         if dc_reply_id:
                             msg_data.quoted_message_id = dc_reply_id
+                        await _wait_for_global_dc_rate_limit(PRIORITY_CHANNEL)
                         await asyncio.to_thread(_bot_module.dc_bot_instance.rpc.send_msg, _bot_module.dc_accid, dc_chat_id, msg_data)
                     except Exception as e:
                         logger.error(f"Failed to send final location: {e}")
@@ -831,6 +865,7 @@ async def handle_tg_edited_channel_post(update: Update, context: ContextTypes.DE
         msg_data = MsgData(text=formatted_msg)
         if author:
             msg_data.override_sender_name = author
+        await _wait_for_global_dc_rate_limit(PRIORITY_CHANNEL)
         dc_sent_id = await asyncio.to_thread(_bot_module.dc_bot_instance.rpc.send_msg, _bot_module.dc_accid, dc_chat_id, msg_data)
         if dc_sent_id:
             database.save_message_map(dc_sent_id, dc_chat_id, post.message_id, tg_channel_id, content_hash=new_hash)
@@ -840,6 +875,7 @@ async def handle_tg_edited_channel_post(update: Update, context: ContextTypes.DE
         logger.error(f"Failed to relay edited channel post to DC: {e}")
 
 
+@_per_chat_serial
 async def handle_tg_edited_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Relay edited Telegram group messages to Delta Chat with [Edited] prefix."""
     import bot as _bot_module
@@ -981,6 +1017,7 @@ async def handle_tg_edited_message(update: Update, context: ContextTypes.DEFAULT
             logger.error(f"Failed to relay edited msg to DC chat {dc_chat_id}: {e}")
 
 
+@_per_chat_serial
 async def handle_tg_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Relay Telegram messages to Delta Chat."""
     import bot as _bot_module
@@ -1291,6 +1328,7 @@ async def handle_tg_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 pass
 
 
+@_per_chat_serial
 async def handle_tg_poll(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handle poll updates (e.g. when a poll is closed)."""
     import bot as _bot_module
@@ -1329,6 +1367,7 @@ async def handle_tg_poll(update: Update, context: ContextTypes.DEFAULT_TYPE):
     
     try:
         msg_data = MsgData(text=text)
+        await _wait_for_global_dc_rate_limit()
         await asyncio.to_thread(_bot_module._dc_send_msg_with_stats, _bot_module.dc_bot_instance, _bot_module.dc_accid, dc_chat_id, msg_data)
         logger.info(f"Relayed TG poll results to DC chat {dc_chat_id}")
     except Exception as e:
@@ -1411,6 +1450,12 @@ async def handle_my_chat_member(update: Update, context: ContextTypes.DEFAULT_TY
     already = database.get_channel_by_tg_id(channel_id)
     if already:
         return  # Already bridged, no need to notify
+
+    # Anyone can make the bot an admin of a channel, again and again: at most one notice per
+    # channel per hour and 6 an hour overall.
+    if not owner_notice_allowed("channel_admin", channel_id):
+        logger.info(f"Not notifying the owner again about channel {channel_id} (notice limit)")
+        return
 
     if channel_username:
         msg_text = (

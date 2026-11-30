@@ -1,0 +1,12 @@
+# Direct dependencies (ranges). Do not install from this file: the Docker build and the CI install the
+# hash-locked requirements.txt generated from it. Update the lock with:
+#   uv pip compile requirements.in --generate-hashes --universal --python-version 3.11 -o requirements.txt
+# then run the tests against the new versions before releasing (a lock is only as good as its tests).
+deltabot-cli==8.1.2
+deltachat2[full]<1.0.0
+deltachat-rpc-server==2.66.0
+python-telegram-bot==22.7
+qrcode>=7.4.2,<8.0.0
+telethon>=1.45.0,<2.0.0
+Pillow>=10.4.0
+httpx>=0.27.0,<1.0.0

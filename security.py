@@ -159,6 +159,14 @@ _dc_send_tokens_ts: float = time.monotonic()
 _dc_send_dispatcher: Optional[asyncio.Task] = None
 
 
+# Group messages go first, but after this many group sends in a row while channel posts are
+# waiting, one channel post gets the next token (so busy groups cannot starve the channels).
+CHANNEL_SHARE_AFTER_GROUPS = 4
+
+
+_group_streak = 0
+
+
 # Set when a new waiter arrives, so a group message doesn't sit out the
 # dispatcher's pause while channel posts are held back.
 _dc_send_wakeup: Optional[asyncio.Event] = None
@@ -176,7 +184,10 @@ CORE_OUTBOX_MAX_PENDING = 8
 CORE_OUTBOX_TRACK_TTL = 600   # stop waiting for a message the core sits on longer than this
 
 
-_core_outbox: collections.deque = collections.deque()   # (dc_msg_id, sent_at)
+CORE_OUTBOX_TRACK_MAX = 200   # tracked entries; the oldest fall out first, so the list cannot grow without bound
+
+
+_core_outbox: collections.deque = collections.deque(maxlen=CORE_OUTBOX_TRACK_MAX)   # (dc_msg_id, sent_at)
 
 
 # DC message states that mean "still in the core's outgoing queue".
@@ -193,14 +204,22 @@ def track_dc_outgoing(dc_msg_id) -> None:
 
 
 def _core_outbox_pending_count() -> int:
-    """How many tracked messages the core has not sent yet. Blocking RPC; run in a thread."""
+    """How many tracked messages the core has not sent yet (counting stops at CORE_OUTBOX_MAX_PENDING).
+
+    Blocking RPC; run in a thread. The core sends its queue in order, so the oldest entries are
+    checked first and the check stops as soon as CORE_OUTBOX_MAX_PENDING of them are still pending:
+    at most CORE_OUTBOX_MAX_PENDING RPCs plus one per entry that has finished since the last check
+    (finished entries are dropped), never one per tracked message."""
     import bot as _bot_module
     now = time.monotonic()
     dc = _bot_module.dc_bot_instance
+    entries = [e for e in list(_core_outbox) if now - e[1] <= CORE_OUTBOX_TRACK_TTL]
     keep = []
-    for msg_id, sent_at in list(_core_outbox):
-        if now - sent_at > CORE_OUTBOX_TRACK_TTL:
-            continue
+    unchecked = []
+    for i, (msg_id, sent_at) in enumerate(entries):
+        if len(keep) >= CORE_OUTBOX_MAX_PENDING:
+            unchecked = entries[i:]
+            break
         try:
             state = dc.rpc.get_message(_bot_module.dc_accid, msg_id).state
         except Exception:
@@ -208,8 +227,8 @@ def _core_outbox_pending_count() -> int:
         if state in (_DC_STATE_OUT_PREPARING, _DC_STATE_OUT_PENDING):
             keep.append((msg_id, sent_at))
     _core_outbox.clear()
-    _core_outbox.extend(keep)
-    return len(keep)
+    _core_outbox.extend(keep + unchecked)
+    return len(keep) + len(unchecked)
 
 
 async def _core_outbox_has_room() -> bool:
@@ -325,7 +344,7 @@ def _first_live_waiter(prio: int) -> Optional[asyncio.Future]:
 
 async def _dc_send_dispatch_loop():
     """Hand out send tokens one by one while anyone is waiting, then exit."""
-    global _dc_send_tokens, _dc_send_dispatcher
+    global _dc_send_tokens, _dc_send_dispatcher, _group_streak
     rate = GLOBAL_DC_RATE_LIMIT / GLOBAL_DC_RATE_WINDOW
     try:
         while True:
@@ -340,11 +359,12 @@ async def _dc_send_dispatch_loop():
                 _send_stats["rate_wait"] += pause
                 await asyncio.sleep(pause)
                 continue
-            if group is not None:
-                fut = _dc_send_waiters[PRIORITY_GROUP].popleft()
-            else:
+            serve_channel = group is None or (channel is not None and _group_streak >= CHANNEL_SHARE_AFTER_GROUPS)
+            if serve_channel and not await _core_outbox_has_room():
                 # Channel posts also wait until the core has worked off its outbox.
-                if not await _core_outbox_has_room():
+                if group is not None:
+                    serve_channel = False   # the core is busy: a group message may still go
+                else:
                     _notify_owner_about_backlog()
                     _dc_send_wakeup.clear()
                     held_since = time.monotonic()
@@ -354,11 +374,16 @@ async def _dc_send_dispatch_loop():
                         pass
                     _send_stats["outbox_wait"] += time.monotonic() - held_since
                     continue
+            if serve_channel:
                 if channel.done():
                     continue
                 fut = _dc_send_waiters[PRIORITY_CHANNEL].popleft()
+                _group_streak = 0
+            else:
+                fut = _dc_send_waiters[PRIORITY_GROUP].popleft()
+                _group_streak += 1
             _dc_send_tokens -= 1
-            _send_stats["group" if group is not None else "channel"] += 1
+            _send_stats["channel" if serve_channel else "group"] += 1
             _global_dc_send_times.append(time.time())
             fut.set_result(None)
     finally:
@@ -469,7 +494,76 @@ async def retry_async(coro_func, *args, max_retries=5, delay=2.0, backoff=2.0, e
     raise last_exception
 
 
+# Per-sender limit for bot commands on Delta Chat (a stranger can write to the bot): 6 a minute,
+# then further commands are dropped without an answer. Memory is bounded.
+COMMAND_RATE_MAX = 6
+
+
+COMMAND_RATE_WINDOW = 60
+
+
+_COMMAND_RATE_MAX_SENDERS = 2000
+
+
+_command_hits: dict = {}
+
+
+_command_hits_lock = threading.Lock()
+
+
+def allow_command(sender_key) -> bool:
+    """True if this sender may run another command now (token window per sender)."""
+    now = time.monotonic()
+    with _command_hits_lock:
+        if len(_command_hits) > _COMMAND_RATE_MAX_SENDERS:
+            for k in [k for k, q in _command_hits.items() if not q or now - q[-1] >= COMMAND_RATE_WINDOW]:
+                del _command_hits[k]
+            if len(_command_hits) > _COMMAND_RATE_MAX_SENDERS:
+                _command_hits.clear()
+        q = _command_hits.setdefault(sender_key, collections.deque())
+        while q and now - q[0] >= COMMAND_RATE_WINDOW:
+            q.popleft()
+        if len(q) >= COMMAND_RATE_MAX:
+            return False
+        q.append(now)
+        return True
+
+
+# Notices to the owner that outsiders or floods can trigger (the bot made admin of a channel, "bulk
+# deletion blocked"): each kind is limited per key and per hour overall.
+_notice_times: dict = {}
+
+
+_notice_lock = threading.Lock()
+
+
+def owner_notice_allowed(kind: str, key=None, per_key_seconds: float = 3600, max_per_hour: int = 6) -> bool:
+    """True if a notice of this kind may go to the owner now; records it when allowed."""
+    now = time.time()
+    with _notice_lock:
+        kinds = _notice_times.setdefault(kind, {"keys": {}, "recent": collections.deque()})
+        recent = kinds["recent"]
+        while recent and now - recent[0] >= 3600:
+            recent.popleft()
+        if len(recent) >= max_per_hour:
+            return False
+        last = kinds["keys"].get(key)
+        if last is not None and now - last < per_key_seconds:
+            return False
+        if len(kinds["keys"]) > 1000:
+            kinds["keys"].clear()
+        kinds["keys"][key] = now
+        recent.append(now)
+        return True
+
+
 _rate_limits: dict[int, list[float]] = defaultdict(list)
+
+
+def _rate_limit_exceeded(chat_id: int) -> bool:
+    """True if this chat is over the rate limit right now. Unlike _is_rate_limited it counts nothing."""
+    now = time.time()
+    return sum(1 for t in _rate_limits.get(chat_id, ()) if now - t < RATE_LIMIT_WINDOW) >= RATE_LIMIT_MAX
 
 
 def _is_rate_limited(chat_id: int) -> bool:
