@@ -278,8 +278,7 @@ class TestOutboxCheck(unittest.TestCase):
 
 class TestChannelShare(unittest.TestCase):
     def tearDown(self):
-        security._dc_send_dispatcher = None
-        security._group_streak = 0
+        reset_limiter()
 
     def setUp(self):
         security._dc_send_tokens = 0.0
@@ -363,88 +362,179 @@ class TestCommandLimits(unittest.TestCase):
         self.assertIs(help_cmd.__name__, "help_cmd")   # the decorated function is returned unchanged
         gated = registered[0][1]
         ev = SimpleNamespace(msg=SimpleNamespace(from_id=77), command="/help")
-        for _ in range(100):
-            gated(None, 1, ev)
+        with patch.object(dc_commands, "is_privileged_sender", return_value=False):
+            for _ in range(100):
+                gated(None, 1, ev)
         self.assertEqual(len(calls), security.COMMAND_RATE_MAX)   # 100 commands from one stranger: 6 answered
+        before = len(calls)
+        with patch.object(dc_commands, "is_privileged_sender", return_value=True):
+            for _ in range(50):                                    # the owner or a sub-admin is never limited
+                gated(None, 1, ev)
+        self.assertEqual(len(calls), before + 50)
         registered[1][1](None, 1, ev)                              # non-command hooks are not gated
         self.assertEqual(calls[-1], "plain")
 
 
-class TestReplyUsesSendLimiter(unittest.TestCase):
+def reset_limiter():
+    """The send limiter is global; a test that uses it must not leave state for the next one."""
+    security._dc_send_dispatcher = None
+    security._group_streak = 0
+    security._dc_send_tokens = float(security.DC_SEND_BURST)
+    security._dc_send_tokens_ts = time.monotonic()
+    for q in security._dc_send_waiters.values():
+        q.clear()
+    security._core_outbox.clear()
+    security._command_hits.clear() if hasattr(security, "_command_hits") else None
+    if hasattr(security, "_reply_tokens"):
+        security._reply_tokens = float(security.COMMAND_REPLY_PER_MINUTE)
+        security._reply_tokens_ts = time.monotonic()
+    if hasattr(dc_helpers, "_reply_pending"):
+        dc_helpers._reply_pending = 0
+
+
+class TestDispatcherSurvivesCancelledWaiter(unittest.TestCase):
+    """S1: a group waiter cancelled while the dispatcher awaits the outbox check."""
+
+    def setUp(self):
+        reset_limiter()
+        security._dc_send_tokens = float(security.DC_SEND_BURST)
+
     def tearDown(self):
-        # the dispatcher task of a loop that was stopped here must not stay registered for later tests
-        security._dc_send_dispatcher = None
-        for q in security._dc_send_waiters.values():
-            q.clear()
+        reset_limiter()
 
-    def _loop_in_thread(self):
-        loop = asyncio.new_event_loop()
-        t = threading.Thread(target=loop.run_forever, daemon=True)
-        t.start()
-        return loop, t
+    def test_cancel_during_the_outbox_check_does_not_kill_the_dispatcher(self):
+        async def scenario():
+            security._group_streak = 4          # the channel is due: the outbox gets checked
 
-    def test_reply_waits_for_a_send_slot(self):
-        loop, t = self._loop_in_thread()
-        waits = []
+            cancelled = []
 
-        async def fake_wait(priority=security.PRIORITY_GROUP):
-            waits.append(priority)
+            async def has_room():
+                # the group waiter is cancelled while the dispatcher awaits, and the outbox is full
+                if not cancelled:
+                    for fut in list(security._dc_send_waiters[security.PRIORITY_GROUP]):
+                        fut.cancel()
+                        cancelled.append(fut)
+                return False
 
-        try:
-            with patch.object(bot, "main_loop", loop), patch.object(dc_helpers, "_wait_for_global_dc_rate_limit", fake_wait), \
-                    patch.object(bot, "_dc_send_msg_with_stats", return_value=42) as send:
-                for _ in range(50):
-                    self.assertEqual(dc_helpers._dc_reply_with_stats(MagicMock(), 1, 9, "msg"), 42)
-        finally:
-            loop.call_soon_threadsafe(loop.stop)
-            t.join(2)
-        self.assertEqual(len(waits), 50)        # every reply took a token
-        self.assertEqual(send.call_count, 50)
+            with patch.object(security, "_core_outbox_has_room", has_room), \
+                    patch.object(security, "_notify_owner_about_backlog", lambda: None):
+                g1 = asyncio.create_task(security._wait_for_global_dc_rate_limit(security.PRIORITY_GROUP))
+                c = asyncio.create_task(security._wait_for_global_dc_rate_limit(security.PRIORITY_CHANNEL))
+                await asyncio.sleep(0)
+                dispatcher = security._dc_send_dispatcher
+                await asyncio.sleep(0.05)
+                g2 = asyncio.create_task(security._wait_for_global_dc_rate_limit(security.PRIORITY_GROUP))
+                await asyncio.wait_for(g2, 3)
+                crashed = dispatcher.done() and dispatcher.exception() is not None
+                c.cancel()
+                g1.cancel()
+                await asyncio.sleep(0)
+                return crashed, dispatcher
 
-    def test_reply_is_dropped_when_no_slot_comes(self):
-        loop, t = self._loop_in_thread()
+        crashed, dispatcher = asyncio.run(scenario())
+        self.assertFalse(crashed, "the dispatcher died with an exception")
 
+
+class TestReplyDoesNotBlockTheDcThread(unittest.TestCase):
+    """S2: command replies are handed to the main loop; the single DC event thread never waits."""
+
+    def setUp(self):
+        reset_limiter()
+        self.loop = asyncio.new_event_loop()
+        self.t = threading.Thread(target=self.loop.run_forever, daemon=True)
+        self.t.start()
+
+    def tearDown(self):
+        self.loop.call_soon_threadsafe(self.loop.stop)
+        self.t.join(2)
+        reset_limiter()
+
+    def gated_donate(self):
+        from deltachat2 import events
+        registered = []
+
+        class FakeCli:
+            def on(self, event):
+                def deco(func):
+                    registered.append(func)
+                    return func
+                return deco
+
+        cli = FakeCli()
+        dc_commands._install_command_rate_limit(cli)
+        cli.on(events.NewMessage(command="/donate"))(dc_commands.dc_donate_command)
+        return registered[0]
+
+    def event(self, contact):
+        return SimpleNamespace(msg=SimpleNamespace(chat_id=100 + contact, from_id=contact, text="/donate"), payload="", command="/donate")
+
+    def test_40_contacts_on_the_one_handler_thread_cost_it_no_waiting(self):
+        gated = self.gated_donate()
+        rpc = MagicMock()
+        sent = []
+        rpc.send_msg.side_effect = lambda *a: sent.append(time.monotonic()) or 1
+        b = MagicMock(rpc=rpc)
+        with patch.object(bot, "main_loop", self.loop), patch.object(security, "_notify_owner_about_backlog", lambda: None), \
+                patch.object(bot, "_is_dc_admin", return_value=False), patch.object(bot, "_dc_subadmin_fp", return_value=None):
+            start = time.monotonic()
+            for contact in range(40):          # what the real handler thread does: one command after the other
+                gated(b, 1, self.event(contact))
+            handler_thread_busy = time.monotonic() - start
+            time.sleep(0.5)
+        within = [x for x in sent if x - start < 1.0]
+        print(f"\n[S2] 40 /donate from 40 contacts on one handler thread: thread busy {handler_thread_busy * 1000:.0f} ms "
+              f"(v2.40.0 first cut: about 42 s), {len(within)} replies sent in the first second")
+        self.assertLess(handler_thread_busy, 1.0)
+        self.assertLessEqual(len(within), security.DC_SEND_BURST + 2)
+
+    def test_many_accounts_share_one_global_reply_budget_but_the_owner_does_not(self):
+        gated = self.gated_donate()
+        scheduled = []
+
+        async def record(bot_, accid, chat_id, data, privileged):
+            scheduled.append((chat_id, privileged))
+            dc_helpers._reply_pending -= 1
+
+        b = MagicMock(rpc=MagicMock())
+        with patch.object(bot, "main_loop", self.loop), patch.object(dc_helpers, "_scheduled_reply", record), \
+                patch.object(bot, "_is_dc_admin", side_effect=lambda b_, a, cid: cid == 7), patch.object(bot, "_dc_subadmin_fp", return_value=None):
+            for contact in range(100, 160):                 # 60 strangers
+                gated(b, 1, self.event(contact))
+            time.sleep(0.2)
+            strangers = len(scheduled)
+            for _ in range(30):                             # the owner, far above the per-sender limit
+                gated(b, 1, self.event(7))
+            time.sleep(0.2)
+        owner = len(scheduled) - strangers
+        print(f"\n[S2] 60 strangers: {strangers} replies scheduled; owner 30 commands: {owner} scheduled")
+        self.assertLessEqual(strangers, security.COMMAND_REPLY_PER_MINUTE)
+        self.assertEqual(owner, 30)
+
+    def test_pending_replies_are_bounded(self):
         async def never(priority=0):
             await asyncio.sleep(60)
 
-        try:
-            with patch.object(bot, "main_loop", loop), patch.object(dc_helpers, "_wait_for_global_dc_rate_limit", never), \
-                    patch.object(dc_helpers, "DC_REPLY_SLOT_TIMEOUT", 0.2), \
-                    patch.object(bot, "_dc_send_msg_with_stats") as send:
-                self.assertIsNone(dc_helpers._dc_reply_with_stats(MagicMock(), 1, 9, "msg"))
-        finally:
-            loop.call_soon_threadsafe(loop.stop)
-            t.join(2)
-        send.assert_not_called()
+        b = MagicMock(rpc=MagicMock())
+        with patch.object(bot, "main_loop", self.loop), patch.object(dc_helpers, "_wait_for_global_dc_rate_limit", never), \
+                patch.object(dc_helpers, "DC_REPLY_MAX_PENDING", 3), patch.object(dc_helpers, "allow_command_reply", lambda: True):
+            for i in range(10):
+                dc_helpers._dc_reply_with_stats(b, 1, 9, "m")
+            time.sleep(0.1)
+            self.assertEqual(dc_helpers._reply_pending, 3)
 
-    def test_real_limiter_bounds_a_flood_of_replies(self):
-        """60 /donate commands handled at once on the Delta Chat thread side: only the burst goes out."""
-        loop, t = self._loop_in_thread()
-        security._dc_send_tokens = float(security.DC_SEND_BURST)
-        security._dc_send_tokens_ts = time.monotonic()
-        security._dc_send_dispatcher = None
-        for q in security._dc_send_waiters.values():
-            q.clear()
-        sent = []
-        rpc = MagicMock()
-        rpc.send_msg.side_effect = lambda *a: sent.append(time.monotonic()) or 1
-        b = MagicMock(rpc=rpc)
-        ev = SimpleNamespace(msg=SimpleNamespace(chat_id=9, from_id=33, text="/donate"), payload="", command="/donate")
-        try:
-            with patch.object(bot, "main_loop", loop), patch.object(dc_helpers, "DC_REPLY_SLOT_TIMEOUT", 1.0, create=True), \
-                    patch.object(security, "_notify_owner_about_backlog", lambda: None):
-                threads = [threading.Thread(target=dc_commands.dc_donate_command, args=(b, 1, ev)) for _ in range(60)]
-                start = time.monotonic()
-                for th in threads:
-                    th.start()
-                for th in threads:
-                    th.join(5)
-        finally:
-            loop.call_soon_threadsafe(loop.stop)
-            t.join(2)
-        within = [s for s in sent if s - start < 1.0]
-        print(f"\n[H1] 60 simultaneous /donate commands: {len(within)} replies sent in the first second")
-        self.assertLessEqual(len(within), security.DC_SEND_BURST + 2)
+    def test_a_reply_that_gets_no_slot_is_dropped_later_without_blocking(self):
+        async def never(priority=0):
+            await asyncio.sleep(60)
+
+        b = MagicMock(rpc=MagicMock())
+        with patch.object(bot, "main_loop", self.loop), patch.object(dc_helpers, "_wait_for_global_dc_rate_limit", never), \
+                patch.object(dc_helpers, "DC_REPLY_SLOT_TIMEOUT", 0.2), patch.object(bot, "_dc_send_msg_with_stats") as send:
+            start = time.monotonic()
+            dc_helpers._dc_reply_with_stats(b, 1, 9, "m")
+            self.assertLess(time.monotonic() - start, 0.1)
+            time.sleep(0.6)
+        send.assert_not_called()
+        self.assertEqual(dc_helpers._reply_pending, 0)
 
 
 class TestChannelsCommandScale(TempDb):

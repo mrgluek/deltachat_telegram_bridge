@@ -10,6 +10,7 @@ import asyncio
 import logging
 import os
 import re
+import threading
 import time
 from dataclasses import dataclass
 from typing import Optional
@@ -19,7 +20,7 @@ import dc_fingerprint
 from deltachat2 import MsgData
 
 from caching import files_are_identical
-from security import _wait_for_global_dc_rate_limit, PRIORITY_GROUP
+from security import _wait_for_global_dc_rate_limit, PRIORITY_GROUP, allow_command_reply
 
 logger = logging.getLogger("tg_dc_bridge")
 
@@ -343,17 +344,91 @@ def _dc_send_msg_with_stats(bot, accid, chat_id, msg_data):
         raise e
 
 
-# A command reply waits at most this long for a send slot; after that it is dropped.
-DC_REPLY_SLOT_TIMEOUT = 10.0
+# --- Command replies -------------------------------------------------------------------------
+#
+# Handlers run on the single Delta Chat event thread, which must never wait for a send slot (all
+# DC -> Telegram relaying stops while it does). A reply is therefore handed to the main event loop
+# and the handler returns at once. Non-privileged replies are bounded three ways: a per-sender
+# command limit (security.allow_command), a global command-reply budget (security.allow_command_reply)
+# and a cap on replies waiting for a slot. The owner and sub-admins skip the global budget and are
+# never dropped for it.
+DC_REPLY_SLOT_TIMEOUT = 60.0        # a scheduled reply gives up waiting for a send slot after this long
+DC_REPLY_MAX_PENDING = 100          # replies waiting for a slot (non-privileged ones are dropped beyond this)
+DC_REPLY_PRIVILEGED_MAX_PENDING = 500
+
+_reply_pending = 0
+_reply_pending_lock = threading.Lock()
+_reply_context = threading.local()   # the command being handled on this thread: (bot, accid, sender id)
+
+
+class reply_context:
+    """Marks the command the current thread is answering, so that replies can tell whether the
+    sender is the owner or a sub-admin (looked up only if the global budget is used up)."""
+
+    def __init__(self, bot, accid, from_id):
+        self.value = (bot, accid, from_id, None)
+
+    def __enter__(self):
+        self.prev = getattr(_reply_context, "value", None)
+        _reply_context.value = self.value
+        return self
+
+    def __exit__(self, *a):
+        _reply_context.value = self.prev
+
+
+def is_privileged_sender(bot, accid, from_id) -> bool:
+    """Owner or Delta Chat sub-admin (matched by key). Costs a few RPCs; the fingerprint is cached."""
+    import bot as _bot_module
+    try:
+        return bool(_bot_module._is_dc_admin(bot, accid, from_id) or _bot_module._dc_subadmin_fp(bot, accid, from_id))
+    except Exception:
+        return False
+
+
+def _current_sender_privileged() -> bool:
+    ctx = getattr(_reply_context, "value", None)
+    if not ctx:
+        return False
+    bot, accid, from_id, known = ctx
+    if known is None:
+        known = is_privileged_sender(bot, accid, from_id)
+        _reply_context.value = (bot, accid, from_id, known)
+    return known
+
+
+async def _dc_send_async(bot, accid, chat_id, msg_data):
+    """A reply from async code: wait for a send slot on the loop, send in a thread, return the id."""
+    import bot as _bot_module
+    await _wait_for_global_dc_rate_limit(PRIORITY_GROUP)
+    return await asyncio.to_thread(_bot_module._dc_send_msg_with_stats, bot, accid, chat_id, msg_data)
+
+
+async def _scheduled_reply(bot, accid, chat_id, msg_data, privileged):
+    global _reply_pending
+    import bot as _bot_module
+    try:
+        try:
+            await asyncio.wait_for(_wait_for_global_dc_rate_limit(PRIORITY_GROUP),
+                                   timeout=None if privileged else DC_REPLY_SLOT_TIMEOUT)
+        except asyncio.TimeoutError:
+            logger.warning(f"Command reply to chat {chat_id} dropped: no send slot within {DC_REPLY_SLOT_TIMEOUT:.0f}s")
+            return
+        await asyncio.to_thread(_bot_module._dc_send_msg_with_stats, bot, accid, chat_id, msg_data)
+    except Exception as e:
+        logger.warning(f"Command reply to chat {chat_id} failed: {e}")
+    finally:
+        with _reply_pending_lock:
+            _reply_pending -= 1
 
 
 def _dc_reply_with_stats(bot, accid, chat_id, msg_data):
-    """Send a command reply from a Delta Chat handler thread through the global send limiter.
+    """Answer a command from a Delta Chat handler thread without blocking it.
 
-    Command replies used to bypass the limiter, so one stranger sending /help in a loop could use
-    up the relay's whole send budget. The reply takes a token like every other send (group
-    priority), waits at most DC_REPLY_SLOT_TIMEOUT seconds for it and is dropped after that.
-    Without a running event loop (tests, start-up) it is sent at once."""
+    With the main loop running the reply is scheduled there (fire and forget, returns None) and
+    goes through the global send limiter like every other send. Without a running loop (tests,
+    start-up) or on the loop thread itself it is sent at once and the message id is returned."""
+    global _reply_pending
     import bot as _bot_module
     loop = getattr(_bot_module, "main_loop", None)
     try:
@@ -361,19 +436,31 @@ def _dc_reply_with_stats(bot, accid, chat_id, msg_data):
     except RuntimeError:
         on_loop_thread = False
     is_running = getattr(loop, "is_running", None)
-    if callable(is_running) and is_running() and not on_loop_thread:
-        try:
-            fut = asyncio.run_coroutine_threadsafe(_wait_for_global_dc_rate_limit(PRIORITY_GROUP), loop)
-        except RuntimeError:
-            fut = None
-        if fut is not None:
-            try:
-                fut.result(timeout=DC_REPLY_SLOT_TIMEOUT)
-            except Exception:
-                fut.cancel()
-                logger.warning(f"Command reply to chat {chat_id} dropped: no send slot within {DC_REPLY_SLOT_TIMEOUT:.0f}s")
-                return None
-    return _bot_module._dc_send_msg_with_stats(bot, accid, chat_id, msg_data)
+    if not (callable(is_running) and is_running()) or on_loop_thread:
+        return _bot_module._dc_send_msg_with_stats(bot, accid, chat_id, msg_data)
+
+    privileged = None
+    if not allow_command_reply():
+        privileged = _current_sender_privileged()
+        if not privileged:
+            logger.info(f"Command reply to chat {chat_id} dropped: global command-reply budget used up")
+            return None
+    if privileged is None:
+        ctx = getattr(_reply_context, "value", None)
+        privileged = bool(ctx and ctx[3])
+    with _reply_pending_lock:
+        limit = DC_REPLY_PRIVILEGED_MAX_PENDING if privileged else DC_REPLY_MAX_PENDING
+        if _reply_pending >= limit:
+            logger.info(f"Command reply to chat {chat_id} dropped: {_reply_pending} replies already waiting")
+            return None
+        _reply_pending += 1
+    try:
+        asyncio.run_coroutine_threadsafe(_scheduled_reply(bot, accid, chat_id, msg_data, privileged), loop)
+    except RuntimeError:
+        with _reply_pending_lock:
+            _reply_pending -= 1
+        return _bot_module._dc_send_msg_with_stats(bot, accid, chat_id, msg_data)
+    return None
 
 
 async def _userbot_leave_chat(tg_chat_id: int):

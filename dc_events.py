@@ -41,7 +41,7 @@ from telegram import ReactionTypeEmoji
 from formatting import TelegramRichPost, get_dc_help_text, _truncate, _format_telegram_entities
 from caching import _get_content_hash
 from media import _extract_telethon_rich_message, _with_rich_post_inputs
-from dc_helpers import async_update_channels_dc, _get_tg_chat_desc, _dc_reply_with_stats, _parse_chat_info_is_private
+from dc_helpers import async_update_channels_dc, _get_tg_chat_desc, _dc_reply_with_stats, _parse_chat_info_is_private, reply_context, is_privileged_sender
 from security import _rate_limit_exceeded, allow_command as security_allow_command, owner_notice_allowed, filtered_sender_fp, _wait_for_global_dc_rate_limit, _is_rate_limited, DC_FALLBACK_PATTERN, _consume_bot_initiated_delete, _is_deletion_rate_limited, DELETE_SYNC_MAX, DELETE_SYNC_WINDOW
 from relay import async_relay_to_tg, _delete_tg_message
 
@@ -461,7 +461,12 @@ def _mark_greeted(contact_id) -> None:
 
 
 def handle_dc_message(bot, accid, event):
-    """Relay Delta Chat messages to Telegram."""
+    """Relay Delta Chat messages to Telegram (replies made on the way are tied to the sender)."""
+    with reply_context(bot, accid, getattr(getattr(event, "msg", None), "from_id", None)):
+        return _handle_dc_message(bot, accid, event)
+
+
+def _handle_dc_message(bot, accid, event):
     import bot as _bot_module
 
     msg = event.msg
@@ -489,7 +494,7 @@ def handle_dc_message(bot, accid, event):
     cmd = text.split()[0] if text else ""
 
     # /channelN, /channelNqr and /channelsyncN are commands too: the same per-sender limit applies
-    if cmd.startswith("/channel") and any(c.isdigit() for c in cmd) and not security_allow_command((accid, from_id)):
+    if cmd.startswith("/channel") and any(c.isdigit() for c in cmd) and not security_allow_command((accid, from_id)) and not is_privileged_sender(bot, accid, from_id):
         logger.info(f"Command {cmd[:20]} from contact {from_id} dropped: per-sender command limit")
         return
 

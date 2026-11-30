@@ -374,13 +374,22 @@ async def _dc_send_dispatch_loop():
                         pass
                     _send_stats["outbox_wait"] += time.monotonic() - held_since
                     continue
+            # The outbox check above awaits: a waiter picked before it may have been cancelled
+            # meanwhile, so the live waiters are looked at again and a done future never gets a
+            # result (and no token is spent on it).
             if serve_channel:
-                if channel.done():
+                if _first_live_waiter(PRIORITY_CHANNEL) is None:
                     continue
                 fut = _dc_send_waiters[PRIORITY_CHANNEL].popleft()
+            else:
+                if _first_live_waiter(PRIORITY_GROUP) is None:
+                    continue
+                fut = _dc_send_waiters[PRIORITY_GROUP].popleft()
+            if fut.done():
+                continue
+            if serve_channel:
                 _group_streak = 0
             else:
-                fut = _dc_send_waiters[PRIORITY_GROUP].popleft()
                 _group_streak += 1
             _dc_send_tokens -= 1
             _send_stats["channel" if serve_channel else "group"] += 1
@@ -526,6 +535,30 @@ def allow_command(sender_key) -> bool:
         if len(q) >= COMMAND_RATE_MAX:
             return False
         q.append(now)
+        return True
+
+
+# All command replies together (a stranger with many accounts has one per-sender allowance each):
+# 20 a minute for non-privileged senders. The owner and sub-admins skip this budget.
+COMMAND_REPLY_PER_MINUTE = 20
+
+
+_reply_tokens = float(COMMAND_REPLY_PER_MINUTE)
+
+
+_reply_tokens_ts = time.monotonic()
+
+
+def allow_command_reply() -> bool:
+    """Take one token of the global command-reply budget; False when it is used up."""
+    global _reply_tokens, _reply_tokens_ts
+    with _command_hits_lock:
+        now = time.monotonic()
+        _reply_tokens = min(float(COMMAND_REPLY_PER_MINUTE), _reply_tokens + (now - _reply_tokens_ts) * COMMAND_REPLY_PER_MINUTE / 60.0)
+        _reply_tokens_ts = now
+        if _reply_tokens < 1:
+            return False
+        _reply_tokens -= 1
         return True
 
 

@@ -54,7 +54,7 @@ import group_watch
 import userbot
 from caching import get_cached_channels_text, set_cached_channels_text, _clear_dc_caches, _invalidate_dc_channel_cache, invalidate_channels_cache, _get_cached_last_msg_id
 from live_locations import get_live_location
-from dc_helpers import async_update_channels_dc, _userbot_leave_chat, _dc_reply_with_stats, _parse_chat_info_is_private, _bot_has_owner
+from dc_helpers import async_update_channels_dc, _userbot_leave_chat, _dc_reply_with_stats, _dc_send_async, reply_context, is_privileged_sender, _parse_chat_info_is_private, _bot_has_owner
 from tg_events import _add_channel_bridge, _send_bot_message
 from userbot import sync_userbot_channels, run_channel_catchup, _channel_workers, _channel_queues
 
@@ -84,10 +84,12 @@ def _install_command_rate_limit(cli) -> None:
             @functools.wraps(func)
             def gated(bot, accid, ev):
                 sender = (accid, getattr(getattr(ev, "msg", None), "from_id", None))
-                if not security.allow_command(sender):
+                if not security.allow_command(sender) and not is_privileged_sender(bot, accid, sender[1]):
+                    # The owner and sub-admins are never held to the per-sender limit
                     logger.info(f"Command {getattr(ev, 'command', '')} from contact {sender[1]} dropped: per-sender command limit")
                     return None
-                return func(bot, accid, ev)
+                with reply_context(bot, accid, sender[1]):
+                    return func(bot, accid, ev)
             decorator(gated)
             return func
         return register
@@ -519,7 +521,7 @@ def dc_channeladd_command(bot, accid, event):
 
     # Use run_coroutine_threadsafe since dc_cli hooks might run in a separate thread
     async def run_add():
-        status_id = await asyncio.to_thread(_dc_reply_with_stats, bot, accid, msg.chat_id, MsgData(text="⏳ Processing channel bridge..."))
+        status_id = await _dc_send_async(bot, accid, msg.chat_id, MsgData(text="⏳ Processing channel bridge..."))
         created_channel = {}
         result = await _add_channel_bridge(payload, creator_dc_fp=creator_fp, created_channel=created_channel)
         # Convert HTML response to Markdown for DC
@@ -529,15 +531,15 @@ def dc_channeladd_command(bot, accid, event):
                 private_chat_id = await asyncio.to_thread(bot.rpc.create_chat_by_contact_id, accid, msg.from_id)
                 if not private_chat_id or not await asyncio.to_thread(_bot_module._is_private_chat, bot, accid, private_chat_id):
                     raise ValueError("Private chat unavailable")
-                sent = await asyncio.to_thread(_dc_reply_with_stats, bot, accid, private_chat_id, MsgData(text=result_md))
+                sent = await _dc_send_async(bot, accid, private_chat_id, MsgData(text=result_md))
                 if not sent:
                     raise ValueError("Private message could not be sent")
                 reply = "✔️ Channel bridged. The invite link was sent privately."
             except Exception:
                 reply = "✔️ Channel bridged, but the invite could not be sent. Ask in a private chat with the bot."
-            await asyncio.to_thread(_dc_reply_with_stats, bot, accid, msg.chat_id, MsgData(text=reply))
+            await _dc_send_async(bot, accid, msg.chat_id, MsgData(text=reply))
             return
-        await asyncio.to_thread(_dc_reply_with_stats, bot, accid, msg.chat_id, MsgData(text=result_md))
+        await _dc_send_async(bot, accid, msg.chat_id, MsgData(text=result_md))
     
     if _bot_module.main_loop:
         asyncio.run_coroutine_threadsafe(run_add(), _bot_module.main_loop)
@@ -603,7 +605,7 @@ def dc_botsend_command(bot, accid, event):
 
     async def run_botsend():
         res = await _send_bot_message(target, cmd_text)
-        await asyncio.to_thread(_dc_reply_with_stats, bot, accid, msg.chat_id, MsgData(text=to_dc_markdown(res)))
+        await _dc_send_async(bot, accid, msg.chat_id, MsgData(text=to_dc_markdown(res)))
 
     if _bot_module.main_loop:
         asyncio.run_coroutine_threadsafe(run_botsend(), _bot_module.main_loop)
@@ -1089,10 +1091,10 @@ def dc_cleanup_command(bot, accid, event):
                     f"• Empty DC chats deleted: {stats['dc_chats_deleted']}\n\n"
                     f"Total items cleaned: {total_removed}"
                 )
-                await asyncio.to_thread(_dc_reply_with_stats, bot, accid, chat_id, MsgData(text=res_text))
+                await _dc_send_async(bot, accid, chat_id, MsgData(text=res_text))
             except Exception as e:
                 logger.error(f"DC manual cleanup failed: {e}")
-                await asyncio.to_thread(_dc_reply_with_stats, bot, accid, chat_id, MsgData(text=f"❌ Cleanup failed: {e}"))
+                await _dc_send_async(bot, accid, chat_id, MsgData(text=f"❌ Cleanup failed: {e}"))
 
         asyncio.run_coroutine_threadsafe(_do_cleanup(), _bot_module.main_loop)
     else:
@@ -1146,9 +1148,9 @@ def dc_userbotsync_command(bot, accid, event):
         return
 
     async def run_sync():
-        await asyncio.to_thread(_dc_reply_with_stats, bot, accid, msg.chat_id, MsgData(text="⏳ Starting Userbot synchronization..."))
+        await _dc_send_async(bot, accid, msg.chat_id, MsgData(text="⏳ Starting Userbot synchronization..."))
         await sync_userbot_channels(force=True)
-        await asyncio.to_thread(_dc_reply_with_stats, bot, accid, msg.chat_id, MsgData(text="✅ Userbot synchronization completed (subscriber counts updated)."))
+        await _dc_send_async(bot, accid, msg.chat_id, MsgData(text="✅ Userbot synchronization completed (subscriber counts updated)."))
     
     if _bot_module.main_loop:
         asyncio.run_coroutine_threadsafe(run_sync(), _bot_module.main_loop)
@@ -1183,10 +1185,10 @@ def dc_userbotjoin_command(bot, accid, event):
         import re
 
         if not (_bot_module.userbot_client and _bot_module.userbot_client.is_connected()):
-            await asyncio.to_thread(_dc_reply_with_stats, bot, accid, msg.chat_id, MsgData(text="❌ Userbot is not connected."))
+            await _dc_send_async(bot, accid, msg.chat_id, MsgData(text="❌ Userbot is not connected."))
             return
 
-        await asyncio.to_thread(_dc_reply_with_stats, bot, accid, msg.chat_id, MsgData(text=f"⏳ Attempting to join via Userbot: {link}..."))
+        await _dc_send_async(bot, accid, msg.chat_id, MsgData(text=f"⏳ Attempting to join via Userbot: {link}..."))
 
         try:
             joined_entity = None
@@ -1204,7 +1206,7 @@ def dc_userbotjoin_command(bot, accid, event):
 
             if invite_hash:
                 if not ImportChatInviteRequest:
-                    await asyncio.to_thread(_dc_reply_with_stats, bot, accid, msg.chat_id, MsgData(text="❌ Telethon not properly installed."))
+                    await _dc_send_async(bot, accid, msg.chat_id, MsgData(text="❌ Telethon not properly installed."))
                     return
 
                 try:
@@ -1270,13 +1272,13 @@ def dc_userbotjoin_command(bot, accid, event):
                             matched_channel.get('tg_channel_username', ''),
                             tg_channel_id
                         )
-                    await asyncio.to_thread(_dc_reply_with_stats, bot, accid, msg.chat_id, MsgData(
+                    await _dc_send_async(bot, accid, msg.chat_id, MsgData(
                         text=f"✅ Userbot joined *{joined_title}* (ID: {tg_channel_id}).\n"
                              f"Invite link saved for future syncs.\n\n"
                              f"Matched to bridged channel #{matched_channel['id']}."
                     ))
                 else:
-                    await asyncio.to_thread(_dc_reply_with_stats, bot, accid, msg.chat_id, MsgData(
+                    await _dc_send_async(bot, accid, msg.chat_id, MsgData(
                         text=f"✅ Userbot joined *{joined_title}* (ID: {tg_channel_id}).\n\n"
                              f"⚠️ This channel is not yet bridged."
                     ))
@@ -1288,11 +1290,11 @@ def dc_userbotjoin_command(bot, accid, event):
                 except Exception:
                     pass
             else:
-                await asyncio.to_thread(_dc_reply_with_stats, bot, accid, msg.chat_id, MsgData(text="⚠️ Joined but could not determine channel details."))
+                await _dc_send_async(bot, accid, msg.chat_id, MsgData(text="⚠️ Joined but could not determine channel details."))
 
         except Exception as e:
             logger.error(f"DC userbotjoin failed for {link}: {e}")
-            await asyncio.to_thread(_dc_reply_with_stats, bot, accid, msg.chat_id, MsgData(text=f"❌ Failed to join: {str(e)[:500]}"))
+            await _dc_send_async(bot, accid, msg.chat_id, MsgData(text=f"❌ Failed to join: {str(e)[:500]}"))
 
     if _bot_module.main_loop:
         asyncio.run_coroutine_threadsafe(do_join(), _bot_module.main_loop)
@@ -1315,10 +1317,10 @@ def dc_status_command(bot, accid, event):
     async def do_status():
         try:
             report = await generate_status_report(is_html=False, bot_ref=bot, accid=accid)
-            await asyncio.to_thread(_dc_reply_with_stats, bot, accid, chat_id, MsgData(text=report))
+            await _dc_send_async(bot, accid, chat_id, MsgData(text=report))
         except Exception as e:
             logger.error(f"Error generating status report for DC: {e}")
-            await asyncio.to_thread(_dc_reply_with_stats, bot, accid, chat_id, MsgData(text=f"❌ Error generating status report: {e}"))
+            await _dc_send_async(bot, accid, chat_id, MsgData(text=f"❌ Error generating status report: {e}"))
 
     if _bot_module.main_loop:
         asyncio.run_coroutine_threadsafe(do_status(), _bot_module.main_loop)
@@ -1346,10 +1348,10 @@ def dc_catchup_command(bot, accid, event):
     async def do_catchup():
         try:
             res_text = await run_channel_catchup(target, is_html=False)
-            await asyncio.to_thread(_dc_reply_with_stats, bot, accid, chat_id, MsgData(text=res_text))
+            await _dc_send_async(bot, accid, chat_id, MsgData(text=res_text))
         except Exception as e:
             logger.error(f"Error during DC /catchup: {e}")
-            await asyncio.to_thread(_dc_reply_with_stats, bot, accid, chat_id, MsgData(text=f"❌ Catchup error: {e}"))
+            await _dc_send_async(bot, accid, chat_id, MsgData(text=f"❌ Catchup error: {e}"))
 
     if _bot_module.main_loop:
         asyncio.run_coroutine_threadsafe(do_catchup(), _bot_module.main_loop)
