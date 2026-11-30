@@ -27,7 +27,12 @@ def check_pixels(img) -> None:
 
 def convert_image_sync(source, output_path: str, max_dim: int, fmt: str, quality: int) -> None:
     """Open `source` (a path or a file object), shrink it to max_dim and save it as fmt."""
-    with Image.open(source) as img:
+    try:
+        img_cm = Image.open(source)
+    except Image.DecompressionBombError as e:
+        # Pillow itself refuses above twice MAX_IMAGE_PIXELS, inside Image.open
+        raise ImageTooLarge(str(e)) from e
+    with img_cm as img:
         check_pixels(img)   # before convert(): RGBA of a huge image needs gigabytes
         if img.mode in ("RGBA", "P"):
             img = img.convert("RGB")
@@ -49,7 +54,11 @@ def sticker_to_webp_sync(file_path: str):
     tmp_fd, out_path = tempfile.mkstemp(suffix=".webp")
     os.close(tmp_fd)
     try:
-        with Image.open(file_path) as img:
+        try:
+            img_cm = Image.open(file_path)
+        except Image.DecompressionBombError as e:
+            raise ImageTooLarge(str(e)) from e
+        with img_cm as img:
             check_pixels(img)
             img = img.convert("RGBA")  # keep transparency
             img.thumbnail((512, 512))

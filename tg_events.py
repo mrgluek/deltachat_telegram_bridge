@@ -393,10 +393,13 @@ async def _send_bot_message(target: str, message_text: str) -> str:
 # Updates are handled concurrently (TG_CONCURRENT_UPDATES), but the messages of one chat must reach
 # Delta Chat in the order they were sent: this serializes the handlers that relay chat content,
 # one lock per chat. A slow download in one chat then holds back only that chat.
-_chat_update_locks = weakref.WeakKeyDictionary()   # event loop -> {chat id: asyncio.Lock}
+_chat_update_locks = weakref.WeakKeyDictionary()   # event loop -> {chat id: [asyncio.Lock, users]}
 
 
 def _per_chat_serial(func):
+    """`users` counts the updates holding or waiting for the lock; an entry is dropped only when it
+    is zero, so a lock that still has a waiter is never evicted (which would let two updates of
+    one chat run at the same time)."""
     @functools.wraps(func)
     async def wrapper(update, context):
         chat = getattr(update, "effective_chat", None)
@@ -404,14 +407,18 @@ def _per_chat_serial(func):
         if chat_id is None:
             return await func(update, context)
         locks = _chat_update_locks.setdefault(asyncio.get_running_loop(), {})
-        lock = locks.get(chat_id)
-        if lock is None:
+        entry = locks.get(chat_id)
+        if entry is None:
             if len(locks) > 2000:
-                for k in [k for k, l in locks.items() if not l.locked()]:
+                for k in [k for k, e in locks.items() if e[1] == 0]:
                     del locks[k]
-            lock = locks[chat_id] = asyncio.Lock()
-        async with lock:
-            return await func(update, context)
+            entry = locks[chat_id] = [asyncio.Lock(), 0]
+        entry[1] += 1
+        try:
+            async with entry[0]:
+                return await func(update, context)
+        finally:
+            entry[1] -= 1
     return wrapper
 
 
@@ -1374,6 +1381,7 @@ async def handle_tg_poll(update: Update, context: ContextTypes.DEFAULT_TYPE):
         logger.error(f"Failed to relay poll results to DC chat {dc_chat_id}: {e}")
 
 
+@_per_chat_serial
 async def handle_tg_reaction(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Relay Telegram reactions to Delta Chat."""
     import bot as _bot_module

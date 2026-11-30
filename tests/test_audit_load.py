@@ -233,6 +233,56 @@ class TestReconcilePassScale(TempDb):
         self.assertLessEqual(done + again, 2 * -(-N_CHANNELS // 20))
 
 
+class TestDroppedPostsAreRecovered(TempDb):
+    """S6: a full userbot queue drops posts; a newer live post must not hide the gap."""
+
+    def test_600_events_against_the_cap_then_a_live_post_then_reconcile(self):
+        tg_id = -1001000000000
+        username = "chan0"
+        reset(userbot, "_dropped_from", "_channel_queues", "_channel_workers", "_channel_pending", "_channel_queued_max", "_reconcile_backoff")
+        caching._last_msg_id_cache.clear()
+        database.add_channel_by_id(tg_id, 5000, "https://i.delta.chat/#x", username=username)
+        caching._update_cached_last_msg_id(tg_id, 0)
+
+        def event(i):
+            return SimpleNamespace(message=SimpleNamespace(id=i), chat_id=tg_id)
+
+        async def scenario():
+            queued = []
+            with patch.object(userbot, "_is_bridged_userbot_chat", return_value=True), \
+                    patch.object(userbot, "_channel_queue_worker", AsyncMock()):
+                results = [await userbot._queue_userbot_event(tg_id, "new", event(i)) for i in range(1, 601)]
+                # the worker relays what was queued (1-500) and the queue drains
+                q = userbot._channel_queues[tg_id]
+                while not q.empty():
+                    q.get_nowait()
+                userbot._channel_pending.clear()
+                userbot._channel_queued_max.clear()
+                caching._update_cached_last_msg_id(tg_id, 500)
+                # a live post arrives, is queued and relayed: the watermark passes the dropped ones
+                self.assertTrue(await userbot._queue_userbot_event(tg_id, "new", event(601)))
+                q.get_nowait()
+                userbot._channel_pending.clear()
+                caching._update_cached_last_msg_id(tg_id, 601)
+            return results
+
+        results = asyncio.run(scenario())
+        self.assertEqual(results.count(True), 500)      # the 100 dropped ones are not counted as queued
+        newest = {tg_id: 601}
+        client = FakeTelegram({tg_id: username}, newest)
+        queue, _stats = run_one_reconcile_pass(client)
+        ids = sorted(c.args[2].message.id for c in queue.await_args_list)
+        print(f"\n[S6] 600 events, cap 500, then a live post: reconcile re-queued {len(ids)} posts, {ids[0]}..{ids[-1]}")
+        for missing in range(501, 601):
+            self.assertIn(missing, ids)
+        run_one_reconcile_pass(client)                    # the gap was longer than one fetch (100): the next pass finishes it
+        self.assertNotIn(tg_id, userbot._dropped_from)  # the gap is closed
+
+    def test_without_drops_reconcile_floor_is_unchanged(self):
+        reset(userbot, "_dropped_from")
+        self.assertIsNone(userbot._recovery_floor(-1001000000001))
+
+
 # --------------------------------------------------------------------------------------------
 # M5: outbox check
 # --------------------------------------------------------------------------------------------

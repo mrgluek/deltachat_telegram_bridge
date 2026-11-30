@@ -283,6 +283,50 @@ class TestImageBomb(TempDb):
         self.assertFalse(os.path.exists(out))   # v2.39.0 fell back to writing the raw bytes
 
 
+class TestImageBombAboveTwiceTheLimit(TempDb):
+    """Pillow raises DecompressionBombError above 2 x MAX_IMAGE_PIXELS inside Image.open; that
+    must not end in the generic fallback that stores the raw bytes."""
+
+    def bomb_bytes(self):
+        buf = io.BytesIO()
+        Image.new("1", (8000, 8000), 0).save(buf, format="PNG")   # 64 MP, a few KB
+        self.assertLess(len(buf.getvalue()), 100_000)
+        return buf.getvalue()
+
+    def test_remote_image_over_50_mp_is_refused_not_stored_raw(self):
+        data = self.bomb_bytes()
+
+        class _Ctx:
+            async def __aenter__(self_inner):
+                return SimpleNamespace(content=data)
+
+            async def __aexit__(self_inner, *a):
+                return False
+
+        out = os.path.join(self.temp.name, "o.webp")
+        with patch.object(bot, "_is_safe_telegram_url", return_value=True), patch.object(media, "_fetch_telegram_bytes", lambda *a, **k: _Ctx()):
+            self.assertFalse(asyncio.run(media._download_image_to_file("https://t.me/x.png", out)))
+        self.assertFalse(os.path.exists(out))
+
+    def test_local_image_over_50_mp_is_refused_not_copied(self):
+        os.makedirs(media.RICH_POST_INTERMEDIATE_DIR, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=media.RICH_POST_INTERMEDIATE_DIR, suffix=".png", delete=False) as f:
+            f.write(self.bomb_bytes())
+            src = f.name
+        out = os.path.join(self.temp.name, "o.webp")
+        try:
+            self.assertFalse(asyncio.run(media._download_image_to_file(src, out)))
+        finally:
+            os.unlink(src)
+        self.assertFalse(os.path.exists(out))
+
+    def test_sticker_over_50_mp_is_refused(self):
+        p = os.path.join(self.temp.name, "bomb.png")
+        with open(p, "wb") as f:
+            f.write(self.bomb_bytes())
+        self.assertIsNone(relay._sticker_to_webp(p))
+
+
 class TestWorkRunsOffTheEventLoop(TempDb):
     """Pillow, zip and DNS must run on worker threads. The same harness ran against v2.39.0."""
 
@@ -364,6 +408,41 @@ class TestConcurrentUpdates(unittest.TestCase):
         asyncio.run(scenario())
         self.assertLess(log.index(("end", 2, 3)), log.index(("end", 1, 1)))        # chat 2 did not wait for chat 1's slow update
         self.assertLess(log.index(("end", 1, 1)), log.index(("start", 1, 2)))      # inside chat 1 the order is kept
+
+    def test_a_lock_with_a_waiter_is_not_evicted_so_one_chat_never_runs_twice_at_once(self):
+        running = {"now": 0, "max": 0}
+        gate = None
+
+        @tg_events._per_chat_serial
+        async def handler(update, context):
+            if update.hold:
+                running["now"] += 1
+                running["max"] = max(running["max"], running["now"])
+                await gate.wait() if update.n == 1 else await asyncio.sleep(0.05)
+                running["now"] -= 1
+
+        def upd(chat, n, hold=False):
+            return SimpleNamespace(effective_chat=SimpleNamespace(id=chat), n=n, hold=hold)
+
+        async def scenario():
+            nonlocal gate
+            gate = asyncio.Event()
+            a = asyncio.create_task(handler(upd(1, 1, True), None))
+            await asyncio.sleep(0)
+            b = asyncio.create_task(handler(upd(1, 2, True), None))      # waits for the lock of chat 1
+            await asyncio.sleep(0)
+            gate.set()                                                    # A finishes, B is woken but has not run yet
+            fillers = [asyncio.create_task(handler(upd(1000 + i, 0), None)) for i in range(2100)]   # many other chats: eviction
+            c = asyncio.create_task(handler(upd(1, 3, True), None))      # a new update of chat 1
+            await asyncio.gather(a, b, c, *fillers)
+
+        asyncio.run(scenario())
+        self.assertEqual(running["max"], 1, "two updates of one chat ran at the same time")
+
+    def test_reactions_are_serialized_with_the_messages_of_their_chat(self):
+        import inspect
+        src = inspect.getsource(tg_events)
+        self.assertRegex(src, r"@_per_chat_serial\nasync def handle_tg_reaction\(")
 
     def test_the_setting_is_read_and_clamped(self):
         with patch.dict(os.environ, {"TG_CONCURRENT_UPDATES": "9999"}):

@@ -412,6 +412,9 @@ async def reconcile_channel_detailed(chan: dict, force: bool = False, hint=None)
 
     # Posts already waiting in the channel queue are not "missed".
     floor_id = max(last_id, _queued_floor(tg_id))
+    recover = _recovery_floor(tg_id)
+    if recover is not None:
+        floor_id = min(floor_id, recover)   # posts dropped from a full queue: start below the gap
     if latest_id <= floor_id:
         return ReconcileResult()
 
@@ -448,9 +451,16 @@ async def reconcile_channel_detailed(chan: dict, force: bool = False, hint=None)
                 def __init__(self, message, cid):
                     self.message = message
                     self.chat_id = cid
-            await _bot_module._queue_userbot_event(tg_id, 'new', MockEvent(msg, tg_id))
-            queued += 1
+            if await _bot_module._queue_userbot_event(tg_id, 'new', MockEvent(msg, tg_id)):
+                queued += 1
 
+    if recover is not None:
+        key = _chan_key(tg_id)
+        if _dropped_from.get(key) == recover:   # no new drops while we fetched
+            if missed_count > fetch_limit and missed_msgs:
+                _dropped_from[key] = max(m.id for m in missed_msgs)   # the gap is longer than one fetch: go on next pass
+            else:
+                _dropped_from.pop(key, None)
     return ReconcileResult(queued=queued, missed=missed_count, capped=missed_count > fetch_limit, stale=stale)
 
 
@@ -842,25 +852,47 @@ def _is_bridged_userbot_chat(chat_id, event):
 
 
 # A flooded public group bridged as a channel must not grow memory without bound: past this many
-# waiting events for one chat further events are dropped. A dropped post is not lost: its
-# watermark does not advance, so reconciliation fetches it again once the queue has drained.
+# waiting events for one chat further events are dropped. A dropped *new post* is recovered: the
+# lowest dropped id is remembered, and once the queue has drained reconciliation fetches from there
+# (a newer live post advancing the watermark does not hide the gap). Dropped edit and delete events
+# are not recovered.
 USERBOT_QUEUE_MAX = 500
 _queue_overflow_logged: dict = {}
+_dropped_from: dict = {}   # chat key -> the id just below the lowest dropped new post
+
+
+def _note_dropped_post(tg_channel_id, event_data) -> None:
+    msg_id = getattr(getattr(event_data, 'message', None), 'id', None)
+    if isinstance(msg_id, int) and msg_id > 0:
+        key = _chan_key(tg_channel_id)
+        _dropped_from[key] = min(_dropped_from.get(key, msg_id - 1), msg_id - 1)
+
+
+def _recovery_floor(tg_channel_id):
+    """Where reconciliation must restart for this chat (a gap left by dropped posts), or None.
+    Only once nothing is waiting any more, so posts still in the queue are not queued twice."""
+    key = _chan_key(tg_channel_id)
+    if key in _dropped_from and _channel_pending.get(key, 0) == 0:
+        return _dropped_from[key]
+    return None
 
 
 async def _queue_userbot_event(tg_channel_id: int, event_type: str, event_data: any):
     """Queue a channel event to process it sequentially."""
     global _channel_queues, _channel_workers
     if not _is_bridged_userbot_chat(tg_channel_id, event_data):
-        return
+        return False
     if tg_channel_id not in _channel_queues:
         _channel_queues[tg_channel_id] = asyncio.Queue()
     if _channel_queues[tg_channel_id].qsize() >= USERBOT_QUEUE_MAX:
         now = time.time()
         if now - _queue_overflow_logged.get(tg_channel_id, 0) > 60:
             _queue_overflow_logged[tg_channel_id] = now
-            logger.warning(f"Userbot queue of chat {tg_channel_id} is full ({USERBOT_QUEUE_MAX} events waiting); dropping new events until it drains. Posts are re-fetched by reconciliation.")
-        return
+            logger.warning(f"Userbot queue of chat {tg_channel_id} is full ({USERBOT_QUEUE_MAX} events waiting); dropping new events until it drains. "
+                           f"Dropped posts are fetched again by reconciliation; dropped edits and deletions are not.")
+        if event_type == 'new':
+            _note_dropped_post(tg_channel_id, event_data)
+        return False
     
     if tg_channel_id not in _channel_workers or _channel_workers[tg_channel_id].done():
         worker_task = asyncio.create_task(_channel_queue_worker(tg_channel_id))
@@ -873,6 +905,7 @@ async def _queue_userbot_event(tg_channel_id: int, event_type: str, event_data: 
         if isinstance(msg_id, int) and msg_id > _channel_queued_max.get(key, 0):
             _channel_queued_max[key] = msg_id
     await _channel_queues[tg_channel_id].put((event_type, event_data))
+    return True
 
 
 async def _channel_queue_worker(tg_channel_id: int):
