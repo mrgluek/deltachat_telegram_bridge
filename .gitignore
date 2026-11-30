@@ -10,6 +10,9 @@ env/
 
 # Database
 bridge.db
+*.db
+*.db-wal
+*.db-shm
 
 # Config
 .env

@@ -9,6 +9,7 @@ export GIT_TERMINAL_PROMPT=0
 # only what was explicitly released reaches the server. In .env.local:
 #   UPDATE_REF=v2.30.0   stay on that release (roll back; empty = newest again)
 #   UPDATE_REF=master    follow a branch instead, as before releases
+#   HEALTH_WAIT=60       seconds to wait after a deploy before checking that the container runs
 #   VERIFY_TAGS=1        deploy only a release whose signature checks out (git verify-tag; a
 #                        branch target is checked with git verify-commit). Without it anyone who
 #                        can push a vX.Y.Z tag to GitHub or to the mirror gets code run here.
@@ -110,7 +111,25 @@ if [ "$LOCAL" != "$REMOTE" ] || [ "$FORCE" = true ]; then
     fi
     docker compose up -d --build
     docker image prune -f
-    echo "✅ Updated, restarted, and cleaned up old images: $(git describe --tags --always)."
+    # A container that exits at once (a bad image, a permission problem) is restarted in a loop by
+    # `restart: unless-stopped`; `up -d` still succeeds. Wait, then check that it is running, is not
+    # restarting and has not restarted since it was created.
+    container_state() {
+        local cid
+        cid=$(docker compose ps -q bridge 2>/dev/null | head -n 1)
+        [ -n "$cid" ] && docker inspect -f '{{.State.Running}} {{.State.Restarting}} {{.RestartCount}}' "$cid" 2>/dev/null
+    }
+    BASE_STATE=$(container_state || true)
+    BASE_RESTARTS=${BASE_STATE##* }
+    sleep "${HEALTH_WAIT:-60}"
+    STATE=$(container_state || true)
+    # shellcheck disable=SC2086
+    set -- $STATE
+    if [ "$1" != "true" ] || [ "$2" != "false" ] || [ "$3" != "${BASE_RESTARTS:-0}" ]; then
+        docker compose logs --tail 30 bridge 2>&1 || true
+        fail "The container is not healthy after the update (running/restarting/restarts: ${STATE:-unknown}). Roll back with UPDATE_REF=<previous tag> in .env.local."
+    fi
+    echo "✅ Updated, restarted, and cleaned up old images: $(git describe --tags --always). Container is running."
 else
     echo "✅ Already on $WHAT (via $ACTIVE_REMOTE). Use -f to force rebuild."
 fi

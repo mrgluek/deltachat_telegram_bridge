@@ -64,6 +64,21 @@ class TestContainerHardening(unittest.TestCase):
         self.assertIn("setpriv --reuid", entry)
         self.assertIn("--no-new-privs", entry)
 
+    def test_base_image_is_pinned_by_digest_and_build_tools_are_locked(self):
+        d = (ROOT / "Dockerfile").read_text()
+        self.assertRegex(d, r"(?m)^FROM python:[\w.\-]+@sha256:[0-9a-f]{64}$")
+        self.assertIn("--no-build-isolation", d)
+        build = (ROOT / "build-requirements.txt").read_text()
+        for pkg in ("setuptools==", "wheel=="):
+            self.assertIn(pkg, build)
+        self.assertGreaterEqual(build.count("--hash=sha256:"), 3)
+
+    def test_no_database_file_is_tracked_and_databases_are_ignored(self):
+        self.assertIn("*.db", (ROOT / ".gitignore").read_text())
+        out = __import__("subprocess").run(["git", "ls-files", "*.db"], cwd=ROOT, capture_output=True, text=True)
+        if out.returncode == 0:
+            self.assertEqual(out.stdout.strip(), "")
+
     def test_requirements_are_pinned_with_hashes(self):
         lines = [l for l in (ROOT / "requirements.txt").read_text().splitlines() if l and not l.startswith(("#", " "))]
         self.assertTrue(lines)

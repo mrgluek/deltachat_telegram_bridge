@@ -598,14 +598,18 @@ class TestChannelsCommandScale(TempDb):
         self.fill_channels()
         self.fill_message_map()
 
-    def test_1000_requests_for_250_channels_cost_one_pass(self):
+    def run_requests(self, payload_user, n=1000, is_private=False, admin_fp=None):
+        """n /channels requests through the real admin and sub-admin checks; returns RPC and query counts."""
+        if admin_fp:
+            database.set_config("admin_dc_fingerprint", admin_fp)
         rpc = MagicMock()
-        rpc.get_basic_chat_info.side_effect = lambda accid, cid: {"name": f"Chan {cid}", "chat_type": "Broadcast"}
+        rpc.get_basic_chat_info.side_effect = lambda accid, cid: {"name": f"Chan {cid}", "chat_type": "Single" if is_private else "Group"}
         rpc.get_chat_contacts.return_value = [1, 2, 3]
-        rpc.get_contact.return_value = SimpleNamespace(id=1)
+        rpc.get_contact.return_value = SimpleNamespace(id=1, address="someone@example.org")
+        rpc.get_contact_encryption_info.return_value = "No encryption."
         b = MagicMock(rpc=rpc)
         queries = collections.Counter()
-        for name in ("get_bridge_message_count", "get_bridge_message_counts", "get_all_channels"):
+        for name in ("get_bridge_message_count", "get_bridge_message_counts", "get_all_channels", "get_channel_dc_creator"):
             orig = getattr(database, name, None)
             if orig is None:
                 continue   # v2.39.0 has no batched count
@@ -619,23 +623,52 @@ class TestChannelsCommandScale(TempDb):
         reply = "_dc_reply_with_stats" if hasattr(dc_commands, "_dc_reply_with_stats") else None
         send_patch = patch.object(dc_commands, reply, side_effect=lambda *a: sent.append(a)) if reply else \
             patch.object(bot, "_dc_send_msg_with_stats", side_effect=lambda *a: sent.append(a))
-        with send_patch, patch.object(bot, "_is_dc_admin", return_value=False):
-            ev = SimpleNamespace(msg=SimpleNamespace(chat_id=9, from_id=33), payload="", command="/channels")
+        with send_patch:
+            ev = SimpleNamespace(msg=SimpleNamespace(chat_id=9, from_id=payload_user), payload="", command="/channels")
             with cpu() as c:
-                for _ in range(1000):
+                for _ in range(n):
                     dc_commands.channels_command_dc(b, 1, ev)
-        rpc_calls = sum(m.call_count for m in (rpc.get_basic_chat_info, rpc.get_chat_contacts, rpc.get_contact))
-        print(f"\n[H1] /channels x1000 over {N_CHANNELS} channels: {rpc_calls} RPCs, {dict(queries)}, {c.ms:.0f} ms CPU")
+        total = len(rpc.method_calls)
+        return total, queries, sent, c.ms, rpc
+
+    def test_1000_requests_for_250_channels_cost_one_pass(self):
+        # the real owner / sub-admin checks run (an owner key is configured), so every request pays its
+        # own few RPCs; the channel list itself is built once
+        total, queries, sent, ms, rpc = self.run_requests(33, admin_fp="A" * 40)
+        per_request = (total - 2 * N_CHANNELS - 1) / 1000
+        print(f"\n[H1] /channels x1000 over {N_CHANNELS} channels: {total} RPCs in all "
+              f"({2 * N_CHANNELS + 1} for the one list pass, about {per_request:.1f} per request for the admin, "
+              f"sub-admin and chat-type checks), {dict(queries)}, {ms:.0f} ms CPU")
         self.assertEqual(len(sent), 1000)
-        # one pass over the channels (2 RPCs each + the own contact), shared by all requests, plus the
-        # one "is this a private chat" lookup every request makes
-        self.assertLessEqual(rpc_calls, 2 * N_CHANNELS + 1 + 1000)
-        self.assertLessEqual(rpc.get_chat_contacts.call_count, N_CHANNELS)
+        self.assertLessEqual(rpc.get_chat_contacts.call_count, N_CHANNELS)    # one pass, shared by all requests
+        self.assertLessEqual(total, 2 * N_CHANNELS + 1 + 6 * 1000)           # plus at most 6 RPCs per request
         self.assertEqual(queries["get_bridge_message_count"], 0)
         self.assertLessEqual(queries["get_bridge_message_counts"], 1)
         text = sent[0][3].text
         self.assertIn("/channel1 ", text)
         self.assertIn("— 💬 48", text)   # 12000 rows / 250 channels = 48 per channel
+
+    def test_sub_admin_view_needs_no_query_per_channel(self):
+        sub_fp = "B" * 40
+        database.add_dc_subadmin(sub_fp, "sub@example.org") if hasattr(database, "add_dc_subadmin") else None
+        conn = database._connect()
+        conn.execute("UPDATE channels SET tg_channel_username = NULL, created_by_dc_fp = ? WHERE id <= 100", (sub_fp,))
+        conn.commit()
+        conn.close()
+        rpc = MagicMock()
+        rpc.get_basic_chat_info.return_value = {"name": "x", "chat_type": "Single"}
+        rpc.get_chat_contacts.return_value = [1, 2]
+        rpc.get_contact.return_value = SimpleNamespace(id=1)
+        queries = collections.Counter()
+        orig = database.get_channel_dc_creator
+        patch.object(database, "get_channel_dc_creator", lambda *a: (queries.update(["creator"]), orig(*a))[1]).start()
+        self.addCleanup(patch.stopall)
+        sent = []
+        with patch.object(bot, "_dc_send_msg_with_stats", side_effect=lambda *a: sent.append(a)), \
+                patch.object(bot, "_is_dc_admin", return_value=False), patch.object(bot, "_dc_subadmin_fp", return_value=sub_fp):
+            dc_commands.channels_command_dc(MagicMock(rpc=rpc), 1, SimpleNamespace(msg=SimpleNamespace(chat_id=9, from_id=33), payload="", command="/channels"))
+        self.assertEqual(queries["creator"], 0)   # v2.40.0 first cut: one query per channel
+        self.assertIn("ID: -100", sent[0][3].text)   # the private channels of this sub-admin are listed
 
 
 # --------------------------------------------------------------------------------------------

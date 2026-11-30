@@ -185,6 +185,8 @@ async def _load_dialog_index() -> Optional[DialogIndex]:
     except Exception as e:
         logger.warning(f"Reconciliation: could not read the dialog list: {_short_error(e)}")
         return None
+    pages = max(1, -(-len(dialogs or []) // 100))
+    logger.info(f"Reconciliation: read {len(dialogs or [])} dialogs of the userbot account in about {pages} GetDialogs request(s)")
     index = DialogIndex()
     for d in dialogs or []:
         entity = getattr(d, 'entity', None)

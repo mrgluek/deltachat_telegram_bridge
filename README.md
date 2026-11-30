@@ -270,8 +270,10 @@ The bot needs to be added to the Telegram group. When you bridge from Telegram, 
 
 - Management commands (`/bridge`, `/unbridge`, `/id`) are restricted to group admins or bot owner (see below). The full permission matrix is in [PERMISSIONS.md](PERMISSIONS.md).
 - When an owner key (fingerprint) is configured, the owner is recognised by the key alone; the e-mail address is not compared as a fallback.
-- Direct `t.me` link previews read only channels and supergroups through the userbot: at most 5 per sender per minute, 30 an hour and 300 a day in total (cache hits are free), at most 60 username lookups an hour, at most 20 images and 3 videos fetched per post, and the preview cache on disk is capped at 200 MB (oldest files first).
-- Delta Chat commands: at most 6 a minute per sender (more are dropped without an answer), and every reply goes through the same send limiter as relayed messages. `/channels` is built once per 10 minutes and shared.
+- Direct `t.me` link previews read only channels and supergroups through the userbot: at most 5 per sender per minute, 30 an hour and 300 a day in total (cache hits are free), at most 100 username lookups a day, a daily byte budget for strangers' previews (`PREVIEW_DAILY_MB`), at most 20 images and 3 videos fetched per post, and the preview cache on disk is capped at 200 MB (oldest files first).
+- Delta Chat commands: at most 6 a minute per sender (more are dropped without an answer; the owner and sub-admins are exempt), all replies to others share a budget of 20 a minute, and every reply goes through the same send limiter as relayed messages without ever blocking the Delta Chat event thread. `/channels` is built once per 10 minutes and shared.
+- Notices to the owner that outsiders can trigger (the bot made admin of a channel, bulk deletion blocked) are limited to one per channel per hour and 6 an hour per kind; an outsider can use that limit up for an hour, and the owner then misses those notices until it resets.
+- A full userbot queue (500 events for one chat) drops new events; dropped new posts are fetched again by reconciliation, dropped edit and delete events are not recovered.
 - Files: the process runs with `umask 077`; at start the Telegram session, the databases and the core's account directory are set to owner-only (`DATA_DIR`, set by the compose file). Dependencies are pinned with hashes (`requirements.txt`, generated from `requirements.in`).
 - Messages are rate-limited to **30 messages per minute per chat** to prevent flooding.
 - **Global outgoing limit**: The bot enforces a global limit of **50 messages per minute** (one every 1.2 s, burst of 5; the relay allows 60) across all Delta Chat interactions to stay within chatmail server limits.
@@ -307,7 +309,7 @@ The bot needs to be added to the Telegram group. When you bridge from Telegram, 
 
 Since the bot depends on `deltabot-cli-py`, you have access to a variety of other management commands. These commands do **not** require the `--telegram-token` argument.
 
-If you are using **Docker**, run these commands using `docker compose exec -u app bridge python bot.py ...` (if the bot is running) or `docker-compose run --rm bridge python bot.py ...` (if stopped).
+If you are using **Docker**, run these commands using `docker compose exec -u app bridge python bot.py ...` (if the bot is running) or `docker compose run --rm bridge python bot.py ...` (if stopped).
 If you are running **locally**, use `venv/bin/python bot.py ...`.
 
 Here are the commands (shown for Docker, assuming the container is running):
@@ -315,31 +317,31 @@ Here are the commands (shown for Docker, assuming the container is running):
 - **Get Invite Link (QR Code data)**: Print the bot's invitation link so you can add it to Delta Chat groups.
   
   ```bash
-  docker compose exec bridge python bot.py link
+  docker compose exec -u app bridge python bot.py link
   ```
 
 - **List accounts**: View the IDs and addresses of configured Delta Chat accounts.
   
   ```bash
-  docker compose exec bridge python bot.py list
+  docker compose exec -u app bridge python bot.py list
   ```
 
 - **Config**: View or set configuration options for the bot account.
   
   ```bash
-  docker compose exec bridge python bot.py config
+  docker compose exec -u app bridge python bot.py config
   ```
 
 - **Remove account**: Remove a specific Delta Chat account if you accidentally created multiple. Replace `ID` with the account number (e.g. `2`).
   
   ```bash
-  docker compose exec bridge python bot.py --account ID remove
+  docker compose exec -u app bridge python bot.py --account ID remove
   ```
 
 - **Admin**: Generates a setup QR code to join an Admin control group where you can manage the bot remotely.
   
   ```bash
-  docker compose exec bridge python bot.py admin
+  docker compose exec -u app bridge python bot.py admin
   ```
 
 *For more details on management commands, see the [deltabot-cli-py repository](https://github.com/deltachat-bot/deltabot-cli-py).*
@@ -490,7 +492,7 @@ python bot.py init api_hash YOUR_API_HASH
 This step requires entering your phone number and the SMS/Telegram validation code. If using Docker, you must run it interactively:
 
 ```bash
-docker compose exec bridge python bot.py init userbot
+docker compose exec -u app bridge python bot.py init userbot
 ```
 
 > [!TIP]

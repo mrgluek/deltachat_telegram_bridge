@@ -1523,7 +1523,7 @@ def _build_dc_channels_text(bot, accid, view_key, sub_fp) -> str:
     if view_key == "dc:all":
         display_channels = channels
     elif sub_fp:
-        display_channels = [c for c in channels if c.get('tg_channel_username') or database.get_channel_dc_creator(c['id']) == sub_fp]
+        display_channels = [c for c in channels if c.get('tg_channel_username') or c.get('created_by_dc_fp') == sub_fp]   # the column came with get_all_channels: no query per channel
     else:
         display_channels = [c for c in channels if c.get('tg_channel_username')]
 

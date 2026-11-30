@@ -40,12 +40,23 @@ class TestSignedDeploy(unittest.TestCase):
         # fake docker and curl, so nothing is built or called
         self.bin = t / "bin"
         self.bin.mkdir()
+        (self.bin / "curl").write_text("#!/bin/sh\necho fake curl $@ >> \"$FAKE_LOG\"\n")
+        (self.bin / "docker").write_text("""#!/bin/sh
+echo fake docker $@ >> "$FAKE_LOG"
+case "$1 $2" in
+  "compose ps") echo cid123 ;;
+  "inspect -f")
+    n=$(cat "$FAKE_COUNT" 2>/dev/null || echo 0); echo $((n+1)) > "$FAKE_COUNT"
+    if [ "$n" -eq 0 ]; then echo "true false 0"; else cat "$FAKE_AFTER"; fi ;;
+esac
+""")
         for tool in ("docker", "curl"):
-            (self.bin / tool).write_text("#!/bin/sh\necho fake $0 $@ >> \"$FAKE_LOG\"\n")
             (self.bin / tool).chmod(0o755)
         self.log = t / "fake.log"
+        self.after = t / "after_state"
+        self.after.write_text("true false 0\n")
         (self.deploy / ".env.local").write_text(
-            f"VERIFY_TAGS=1\nALLOWED_SIGNERS={t / 'allowed_signers'}\n")
+            f"VERIFY_TAGS=1\nALLOWED_SIGNERS={t / 'allowed_signers'}\nHEALTH_WAIT=0\nMONITOR_URL=https://ping.example/x\n")
         run(["git", "checkout", "-q", "v1.0.0"], self.deploy)
 
     def tearDown(self):
@@ -59,7 +70,8 @@ class TestSignedDeploy(unittest.TestCase):
         return run(["git", "rev-parse", "HEAD"], self.origin).stdout.strip()
 
     def update(self):
-        env = {"PATH": f"{self.bin}:{os.environ['PATH']}", "FAKE_LOG": str(self.log),
+        env = {"PATH": f"{self.bin}:{os.environ['PATH']}", "FAKE_LOG": str(self.log), "FAKE_AFTER": str(self.after),
+               "FAKE_COUNT": str(Path(self.tmp) / "count"),
                "GIT_CONFIG_GLOBAL": str(Path(self.tmp) / "gitconfig")}
         (Path(self.tmp) / "gitconfig").write_text("[gpg]\n\tformat = ssh\n")
         return run(["bash", str(self.deploy / "update.sh")], self.deploy, env, check=False)
@@ -84,10 +96,38 @@ class TestSignedDeploy(unittest.TestCase):
         self.assertIn("docker", self.log.read_text())
 
     def test_without_verify_tags_an_unsigned_tag_is_still_deployed(self):
-        (self.deploy / ".env.local").write_text("")
+        (self.deploy / ".env.local").write_text("HEALTH_WAIT=0\n")
         new = self.release("v1.0.1", signed=False)
         self.assertEqual(self.update().returncode, 0)
         self.assertEqual(self.head(), new)
+
+    def deploy_with_state_after(self, state):
+        (Path(self.tmp) / "count").unlink(missing_ok=True)
+        self.after.write_text(state + "\n")
+        (self.deploy / ".env.local").write_text(
+            f"VERIFY_TAGS=1\nALLOWED_SIGNERS={Path(self.tmp) / 'allowed_signers'}\nHEALTH_WAIT=0\nMONITOR_URL=https://ping.example/x\n")
+        self.release("v1.0.1", signed=True)
+        res = self.update()
+        return res, self.log.read_text()
+
+    def test_a_healthy_container_reports_success(self):
+        res, log = self.deploy_with_state_after("true false 0")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertNotIn("/fail", log)
+
+    def test_a_container_in_a_restart_loop_is_reported_as_a_failure(self):
+        for state in ("true true 0", "false false 0", "true false 3"):
+            with self.subTest(state=state):
+                res, log = self.deploy_with_state_after(state)
+                self.assertNotEqual(res.returncode, 0, res.stdout)
+                self.assertIn("not healthy", res.stdout)
+                self.assertIn("https://ping.example/x/fail", log)
+                self.log.unlink()
+                # next subtest needs a fresh release tag on the same repo state
+                run(["git", "checkout", "-q", "v1.0.0"], self.deploy)
+                run(["git", "tag", "-d", "v1.0.1"], self.origin)
+                run(["git", "tag", "-d", "v1.0.1"], self.deploy, check=False)
+                run(["git", "reset", "-q", "--hard", "HEAD~1"], self.origin)
 
 
 if __name__ == "__main__":
