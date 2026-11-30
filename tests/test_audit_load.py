@@ -266,6 +266,7 @@ class TestDroppedPostsAreRecovered(TempDb):
                 caching._update_cached_last_msg_id(tg_id, 601)
             return results
 
+        self.addCleanup(reset, userbot, "_dropped_from", "_channel_queues", "_channel_workers", "_channel_pending", "_channel_queued_max")
         results = asyncio.run(scenario())
         self.assertEqual(results.count(True), 500)      # the 100 dropped ones are not counted as queued
         newest = {tg_id: 601}
@@ -644,17 +645,18 @@ class TestChannelsCommandScale(TempDb):
 class TestPreviewLimits(TempDb):
     def setUp(self):
         super().setUp()
-        reset(dc_events, "_preview_entities", "_preview_resolve_times", "_preview_work_times")
+        reset(dc_events, "_preview_entities", "_preview_resolve_times", "_preview_work_times", "_preview_bytes")
 
     def tearDown(self):
-        reset(dc_events, "_preview_entities", "_preview_resolve_times", "_preview_work_times")
+        reset(dc_events, "_preview_entities", "_preview_resolve_times", "_preview_work_times", "_preview_bytes")
         super().tearDown()
 
-    def run_previews(self, n, username_for):
+    def run_previews(self, n, username_for, **handler_kwargs):
         from telethon.tl.types import Channel
         client = MagicMock()
         client.is_connected.return_value = True
         channel = MagicMock(spec=Channel)
+        client.get_input_entity = AsyncMock(return_value="peer")
         client.get_entity = AsyncMock(return_value=channel)
         client.get_messages = AsyncMock(return_value=None)
 
@@ -664,7 +666,7 @@ class TestPreviewLimits(TempDb):
                     patch.object(bot, "_async_handle_direct_tg_post", dc_events._async_handle_direct_tg_post), \
                     patch.object(dc_events, "_react"):
                 for i in range(n):
-                    await dc_events._async_handle_direct_tg_post(MagicMock(), 1, 2, username_for(i), 1000 + i)
+                    await dc_events._async_handle_direct_tg_post(MagicMock(), 1, 2, username_for(i), 1000 + i, **handler_kwargs)
         asyncio.run(go())
         return client
 
@@ -678,10 +680,59 @@ class TestPreviewLimits(TempDb):
         client = self.run_previews(500, lambda i: "durov")
         self.assertLessEqual(client.get_messages.await_count, 30)   # the hourly global budget
 
-    def test_username_lookups_are_capped_per_hour(self):
+    def test_username_lookups_are_capped_per_day(self):
         with patch.object(dc_events, "PREVIEW_GLOBAL_PER_HOUR", 10 ** 6, create=True), patch.object(dc_events, "PREVIEW_GLOBAL_PER_DAY", 10 ** 6, create=True):
             client = self.run_previews(400, lambda i: f"channel{i}")
-        self.assertLessEqual(client.get_entity.await_count, 60)   # lookups per hour
+        self.assertLessEqual(client.get_entity.await_count, 100)   # lookups per day
+
+    def test_owner_and_sub_admin_previews_skip_the_global_budget(self):
+        client = self.run_previews(100, lambda i: "durov", privileged=True)
+        self.assertGreater(client.get_messages.await_count, 30)
+        dc_events._preview_work_times.clear() if hasattr(dc_events, "_preview_work_times") else None
+
+    def test_daily_byte_budget_stops_strangers_but_not_the_owner(self):
+        from telethon.tl.types import Channel
+        sent = []
+
+        async def fake_send(bot_, accid, chat_id, msg_data):
+            if msg_data.file and not dc_events._preview_privileged.get():
+                dc_events._count_preview_bytes(msg_data.file)
+            sent.append(msg_data.file)
+
+        fetched = []
+
+        async def fake_pkg(post, path, dc_chat_id=None):
+            fetched.append(path)
+            with open(path, "wb") as f:
+                f.write(b"x" * (10 * 1024 * 1024))   # a 10 MB package
+            return True
+
+        post = SimpleNamespace(author_name="A", text_markdown="hi", image_urls=["u", "v"], videos=[], is_rich=True, teaser="t", album_post_ids=[1])
+        client = MagicMock()
+        client.is_connected.return_value = True
+        client.get_input_entity = AsyncMock(return_value="peer")
+        client.get_entity = AsyncMock(return_value=MagicMock(spec=Channel))
+        client.get_messages = AsyncMock(return_value=None)
+
+        async def go(privileged, n):
+            with patch.object(bot, "userbot_client", client), patch.object(bot, "_extract_public_tg_post_rich", AsyncMock(return_value=post)), \
+                    patch.object(bot, "_package_tg_post_webxdc", fake_pkg), patch.object(dc_events, "_send_preview_reply", fake_send), \
+                    patch.object(dc_events, "_react"), patch.object(dc_events, "PREVIEW_DAILY_BYTES", 35 * 1024 * 1024), \
+                    patch.object(dc_events, "PREVIEW_GLOBAL_PER_HOUR", 10 ** 6, create=True), patch.object(dc_events, "PREVIEW_GLOBAL_PER_DAY", 10 ** 6, create=True), \
+                    patch.object(database, "add_cached_tg_post"), patch.object(database, "get_cached_tg_post", return_value=None):
+                for i in range(n):
+                    await dc_events._async_handle_direct_tg_post(MagicMock(), 1, 2, "durov", 100 + i, privileged=privileged)
+
+        # count bytes the way the real _send_preview_reply does (it is replaced above to avoid the limiter)
+        real_count = dc_events._count_preview_bytes
+        with patch.object(dc_events, "_count_preview_bytes", real_count):
+            asyncio.run(go(False, 10))
+        strangers = len([f for f in sent if f])
+        asyncio.run(go(True, 5))
+        owner = len([f for f in sent if f]) - strangers
+        print(f"\n[S4] 10 previews of 10 MB package against a 35 MB daily budget: {strangers} delivered to strangers, owner {owner} of 5")
+        self.assertLessEqual(strangers, 4)     # 35 MB budget: the check is made before each fetch, so at most one over
+        self.assertEqual(owner, 5)
 
     def test_cache_directory_is_capped_oldest_first(self):
         with tempfile.TemporaryDirectory() as d:

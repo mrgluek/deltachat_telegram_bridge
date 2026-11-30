@@ -208,6 +208,42 @@ class TestInitadminNeedsAKey(TempDb):
         self.assertEqual(database.get_admin_email(), "x@example.org")
 
 
+class TestInitadminMigration(TempDb):
+    """An existing deploy with admin_dc_email and no fingerprint."""
+
+    def setUp(self):
+        super().setUp()
+        database.set_config("admin_dc_email", "owner@example.org")
+        database.set_config("admin_dc_fingerprint", "")
+
+    def initadmin(self, address, fp):
+        sent = []
+        b = dc_bot(chat_info={"chat_type": "Single"})
+        b.rpc.get_contact.return_value = SimpleNamespace(address=address, display_name="X", id=7)
+        with patch.object(bot, "_dc_send_msg_with_stats", side_effect=lambda b_, a, c, d: sent.append(d.text)), \
+                patch.object(bot, "_get_contact_fingerprint", return_value=fp):
+            dc_commands.initadmin_command(b, 1, SimpleNamespace(msg=SimpleNamespace(chat_id=3, from_id=7, text="/initadmin"), payload="", command="/initadmin"))
+        return sent
+
+    def test_the_address_alone_is_not_the_owner_any_more(self):
+        b = dc_bot()
+        b.rpc.get_contact.return_value = SimpleNamespace(address="owner@example.org", display_name="X", id=7)
+        self.assertFalse(dc_helpers._is_dc_admin(b, 1, 7))
+
+    def test_the_owner_binds_the_key_from_their_address(self):
+        sent = self.initadmin("owner@example.org", "C" * 40)
+        self.assertTrue(any("You are now the admin" in t for t in sent), sent)
+        self.assertEqual(database.get_admin_fingerprint(), "C" * 40)
+        b = dc_bot()
+        with patch.object(dc_helpers, "_get_contact_fingerprint", return_value="C" * 40):
+            self.assertTrue(dc_helpers._is_dc_admin(b, 1, 7))
+
+    def test_another_address_cannot_claim_it(self):
+        sent = self.initadmin("stranger@example.org", "D" * 40)
+        self.assertTrue(any("already set" in t for t in sent), sent)
+        self.assertIsNone(database.get_admin_fingerprint())
+
+
 class TestPrivateChatDetectionUsesTheRealShape(TempDb):
     def test_first_contact_greeting_fires_in_a_private_chat(self):
         if hasattr(dc_events, "_greeted_ids"):
@@ -492,6 +528,24 @@ class TestFileModes(unittest.TestCase):
             file_perms.harden_session_files(os.path.join(data, "userbot_session"))
             self.assertEqual(stat.S_IMODE(os.stat(outside).st_mode), 0o644)
 
+    def test_harden_data_dir_does_not_follow_symlinked_files_or_directories(self):
+        import file_perms
+        with tempfile.TemporaryDirectory() as d:
+            outside_dir = os.path.join(d, "outside_dir")
+            os.makedirs(outside_dir)
+            os.chmod(outside_dir, 0o755)
+            outside_file = os.path.join(d, "outside.txt")
+            with open(outside_file, "w") as f:
+                f.write("x")
+            os.chmod(outside_file, 0o644)
+            data = os.path.join(d, "data")
+            os.makedirs(data)
+            os.symlink(outside_dir, os.path.join(data, "linked_dir"))
+            os.symlink(outside_file, os.path.join(data, "linked_file"))
+            file_perms.harden_data_dir(data)
+            self.assertEqual(stat.S_IMODE(os.stat(outside_dir).st_mode), 0o755)
+            self.assertEqual(stat.S_IMODE(os.stat(outside_file).st_mode), 0o644)
+
     def test_run_cli_hardens_before_anything_else(self):
         src = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bot.py")).read()
         body = src.split("def run_cli():", 1)[1]
@@ -524,7 +578,14 @@ class TestBounds(unittest.TestCase):
                     await userbot._queue_userbot_event(-100555, "new", event)
             return userbot._channel_queues[-100555].qsize()
 
-        self.assertEqual(asyncio.run(scenario()), userbot.USERBOT_QUEUE_MAX)
+        try:
+            self.assertEqual(asyncio.run(scenario()), userbot.USERBOT_QUEUE_MAX)
+        finally:   # global state other tests (the send limiter's backlog count) read
+            userbot._channel_queues.clear()
+            userbot._channel_workers.clear()
+            userbot._channel_pending.clear()
+            userbot._channel_queued_max.clear()
+            userbot._dropped_from.clear()
 
     def test_owner_notices_are_throttled(self):
         security._notice_times.clear()

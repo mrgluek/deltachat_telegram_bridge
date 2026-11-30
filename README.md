@@ -156,7 +156,8 @@ The bot supports customizing message retention and attachment size limits via en
 | `DELETE_DEVICE_AFTER` | Local message retention duration (in seconds). Delta Chat core automatically deletes messages older than this. | `604800` (7 days) |
 | `MAX_ATTACHMENT_SIZE_MB` | Maximum size of attachments to download and relay (in megabytes). Files larger than this will be skipped. | `50` |
 | `TG_CONCURRENT_UPDATES` | How many Telegram updates are handled at the same time (1-256). Messages of one chat are still handled in order; a slow download in one chat no longer holds up the other chats and the commands. | `16` |
-| `DISPLAY_NAME`, `STATUS_TEXT` | Name and status text of the Delta Chat bot account, set at start (empty = leave as it is). | *(empty)* |
+| `PREVIEW_DAILY_MB` | Megabytes of files that link previews requested by strangers may deliver per day. The owner and sub-admins are exempt. Worst case on disk: this value times `DELETE_DEVICE_AFTER` in days (default 1 GB x 7 = about 7 GB) plus the 200 MB preview cache. | `1024` |
+| `DISPLAY_NAME`, `STATUS_TEXT` | Name and status text of the Delta Chat bot account, set at start (empty = the name saved by `init dc`, else "TG Bridge" for the name; the status text is left alone). | *(empty)* |
 
 Every setting must also be listed in the `environment` section of `docker-compose.yml`, otherwise it never reaches the container (`tests/test_deploy_files.py` checks this). `.env.example` shows all of them.
 
@@ -273,7 +274,7 @@ The bot needs to be added to the Telegram group. When you bridge from Telegram, 
 - Delta Chat commands: at most 6 a minute per sender (more are dropped without an answer), and every reply goes through the same send limiter as relayed messages. `/channels` is built once per 10 minutes and shared.
 - Files: the process runs with `umask 077`; at start the Telegram session, the databases and the core's account directory are set to owner-only (`DATA_DIR`, set by the compose file). Dependencies are pinned with hashes (`requirements.txt`, generated from `requirements.in`).
 - Messages are rate-limited to **30 messages per minute per chat** to prevent flooding.
-- **Global outgoing limit**: The bot enforces a global limit of **60 messages per minute** across all Delta Chat interactions to stay within chatmail server limits.
+- **Global outgoing limit**: The bot enforces a global limit of **50 messages per minute** (one every 1.2 s, burst of 5; the relay allows 60) across all Delta Chat interactions to stay within chatmail server limits.
 - **Deletion Safety Guard**: To prevent accidental data loss, the bot limits automatic deletion sync to **5 messages per 60 seconds**. Bulk deletions are blocked and reported to the admin. Note: technical deletions (like replacing an old message during an edit fallback) are exempt from this limit.
 - Sender names are HTML-escaped before being sent to Telegram to prevent injection.
 - Bot messages from both sides are filtered out to prevent echo loops.

@@ -317,15 +317,12 @@ def _is_dc_admin(bot, accid, from_id):
             logger.warning(f"Admin fingerprint missing or mismatched for {from_id}")
             return False
 
-        # 3. Email fallback (only used if fingerprint is not configured)
-        stored_email = database.get_config("admin_dc_email")
-        if stored_email and contact:
-            email = contact.address.replace(' ', '').lower()
-            target = stored_email.replace(' ', '').lower()
-            logger.debug(f"Admin check (email): stored={stored_email}, current={email}")
-            if email == target:
-                return True
-                
+        # 3. No fingerprint configured: nobody is the admin. An address alone is not an identity
+        # (before 2.40.0 an owner set by address only was matched by it). The owner of such a
+        # deploy binds the key once with /initadmin from that address (see initadmin_command).
+        if database.get_config("admin_dc_email"):
+            logger.debug("Admin check: the owner is set by address only; a key must be bound with /initadmin")
+
     except Exception as e:
         logger.error(f"Error during admin verification: {e}")
         

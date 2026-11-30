@@ -12,8 +12,12 @@ _SECRET_NAME_MARKERS = (".session", ".db", "-wal", "-shm", "-journal", ".sqlite"
 
 
 def _chmod(path: str, mode: int) -> bool:
+    """chmod a regular file or directory; a symlink is skipped (chmod would change its target)."""
     try:
-        if stat.S_IMODE(os.lstat(path).st_mode) != mode:
+        st = os.lstat(path)
+        if stat.S_ISLNK(st.st_mode):
+            return False
+        if stat.S_IMODE(st.st_mode) != mode:
             os.chmod(path, mode)
             return True
     except OSError as e:

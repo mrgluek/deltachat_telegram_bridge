@@ -22,6 +22,7 @@ same pattern as the rest of this refactor.
 """
 import asyncio
 import collections
+import contextvars
 import heapq
 import html
 import json
@@ -78,6 +79,39 @@ _preview_work_times = collections.deque()
 _preview_budget_lock = threading.Lock()
 
 
+# Bytes delivered by previews that strangers asked for. Every delivered file is also copied into the
+# core's blob directory (kept DELETE_DEVICE_AFTER, 7 days by default), which the cache-dir cap does
+# not cover: worst case on disk is about PREVIEW_DAILY_MB x 7 days plus one 50 MB package per
+# concurrent preview. The owner and sub-admins are exempt.
+def _env_mb(name: str, default: int) -> int:
+    try:
+        return max(1, int(os.environ.get(name, default)))
+    except (TypeError, ValueError):
+        return default
+
+
+PREVIEW_DAILY_BYTES = _env_mb("PREVIEW_DAILY_MB", 1024) * 1024 * 1024
+_preview_bytes = collections.deque()   # (monotonic time, bytes)
+_preview_privileged = contextvars.ContextVar("preview_privileged", default=False)
+
+
+def _preview_bytes_today() -> int:
+    now = time.monotonic()
+    with _preview_budget_lock:
+        while _preview_bytes and now - _preview_bytes[0][0] >= 86400:
+            _preview_bytes.popleft()
+        return sum(b for _t, b in _preview_bytes)
+
+
+def _count_preview_bytes(path) -> None:
+    try:
+        size = os.path.getsize(path)
+    except (OSError, TypeError):
+        return
+    with _preview_budget_lock:
+        _preview_bytes.append((time.monotonic(), size))
+
+
 def _allow_global_preview_work() -> bool:
     now = time.monotonic()
     with _preview_budget_lock:
@@ -95,7 +129,7 @@ def _allow_global_preview_work() -> bool:
 # Username lookups (contacts.ResolveUsername) are what Telegram limits most strictly. A resolved
 # channel is remembered for an hour (an unresolvable one for 10 minutes) and the number of real
 # lookups per hour is capped; past the cap the preview uses the public web embed only.
-PREVIEW_RESOLVE_PER_HOUR = 60
+PREVIEW_RESOLVE_PER_DAY = 100
 PREVIEW_ENTITY_TTL = 3600
 PREVIEW_ENTITY_NEG_TTL = 600
 PREVIEW_ENTITY_CACHE_MAX = 500
@@ -104,20 +138,25 @@ _preview_resolve_times = collections.deque()
 
 
 async def _resolve_preview_entity(client, username: str):
-    """The userbot's entity for a public username, from cache or one lookup; None if unavailable."""
+    """The userbot's entity for a public username, from cache or a lookup; None if unavailable.
+
+    get_input_entity answers from Telethon's session cache when it knows the name and only then
+    falls back to contacts.ResolveUsername. Every attempt counts against the daily cap, so the
+    cap bounds the worst case (it is below the daily preview budget, so it really binds)."""
     key = username.lower()
     now = time.monotonic()
     hit = _preview_entities.get(key)
     if hit and hit[1] > now:
         return hit[0]
-    while _preview_resolve_times and now - _preview_resolve_times[0] >= 3600:
+    while _preview_resolve_times and now - _preview_resolve_times[0] >= 86400:
         _preview_resolve_times.popleft()
-    if len(_preview_resolve_times) >= PREVIEW_RESOLVE_PER_HOUR:
-        logger.info(f"Preview: username lookup budget used up ({PREVIEW_RESOLVE_PER_HOUR}/h); not resolving @{username}")
+    if len(_preview_resolve_times) >= PREVIEW_RESOLVE_PER_DAY:
+        logger.info(f"Preview: username lookup budget used up ({PREVIEW_RESOLVE_PER_DAY}/day); not resolving @{username}")
         return None
     _preview_resolve_times.append(now)
     try:
-        entity = await asyncio.wait_for(client.get_entity(username), timeout=15.0)
+        peer = await asyncio.wait_for(client.get_input_entity(username), timeout=15.0)
+        entity = await asyncio.wait_for(client.get_entity(peer), timeout=15.0)
     except Exception as e:
         logger.warning(f"Userbot entity lookup failed for @{username}: {e}")
         entity = None
@@ -182,6 +221,8 @@ def _limit_preview_work(func):
 
 async def _send_preview_reply(bot, accid, chat_id, msg_data):
     import bot as _bot_module
+    if getattr(msg_data, "file", None) and not _preview_privileged.get():
+        _count_preview_bytes(msg_data.file)
     await _wait_for_global_dc_rate_limit()
     return await asyncio.to_thread(_bot_module._dc_send_msg_with_stats, bot, accid, chat_id, msg_data)
 
@@ -198,11 +239,13 @@ def _react(bot, accid, msg_id, reaction: str):
 
 @_limit_preview_work
 @_with_rich_post_inputs
-async def _async_handle_direct_tg_post(bot, accid: int, dc_chat_id: int, username: str, post_id: int, dc_msg_id: Optional[int] = None, owner_requested: bool = False):
+async def _async_handle_direct_tg_post(bot, accid: int, dc_chat_id: int, username: str, post_id: int, dc_msg_id: Optional[int] = None, owner_requested: bool = False, privileged: bool = False):
     """Fetch and deliver a direct Telegram post to a Delta Chat conversation."""
     import bot as _bot_module
     clean_username = str(username).lstrip('@').strip()
     cache_key = f"{clean_username.lower()}/{post_id}"
+    _preview_privileged.set(bool(privileged or owner_requested))
+    over_byte_budget = not _preview_privileged.get() and _preview_bytes_today() >= PREVIEW_DAILY_BYTES
     try:
         # 1. Periodic cleanup of expired cache entries
         try:
@@ -217,6 +260,10 @@ async def _async_handle_direct_tg_post(bot, accid: int, dc_chat_id: int, usernam
             text = cached.get("text") or ""
             file_path = cached.get("file_path")
             if post_type in ("webxdc", "photo") and file_path and os.path.exists(file_path):
+                if over_byte_budget:
+                    logger.info(f"Direct TG post @{clean_username}/{post_id}: daily preview byte budget used up; not sending the file")
+                    _react(bot, accid, dc_msg_id, "⛔")
+                    return
                 await _send_preview_reply(bot, accid, dc_chat_id, MsgData(text=text, file=file_path))
                 logger.info(f"Direct TG post @{clean_username}/{post_id}: served from cache ({post_type})")
                 _react(bot, accid, dc_msg_id, "☑️")
@@ -228,7 +275,7 @@ async def _async_handle_direct_tg_post(bot, accid: int, dc_chat_id: int, usernam
                 return
 
         # 3. Cache miss: this costs Telegram requests, CPU and disk, so it shares a global budget
-        if not _allow_global_preview_work():
+        if over_byte_budget or (not _preview_privileged.get() and not _allow_global_preview_work()):
             logger.info(f"Direct TG post @{clean_username}/{post_id}: global preview budget used up; not fetching")
             _react(bot, accid, dc_msg_id, "⛔")
             return
@@ -648,24 +695,26 @@ def _handle_dc_message(bot, accid, event):
                     target_post_id = int(post_id_str)
                     logger.info(f"Detected direct Telegram post link for @{post_username}/{target_post_id} in DC chat {dc_chat_id}")
                     is_owner_sender = _bot_module._is_dc_admin(bot, accid, msg.from_id)
+                    # owner and sub-admins are not held to the global preview budgets
+                    is_privileged_preview = bool(is_owner_sender or _bot_module._dc_subadmin_fp(bot, accid, msg.from_id))
                     # React immediately, synchronously: the async task below may sit queued
                     # behind other work on the shared userbot event loop for a while before
                     # it gets to run its own "⏳" reaction.
                     _react(bot, accid, msg.id, "⏳")
                     if _bot_module.main_loop and _bot_module.main_loop.is_running():
                         asyncio.run_coroutine_threadsafe(
-                            _bot_module._async_handle_direct_tg_post(bot, accid, dc_chat_id, post_username, target_post_id, msg.id, owner_requested=is_owner_sender),
+                            _bot_module._async_handle_direct_tg_post(bot, accid, dc_chat_id, post_username, target_post_id, msg.id, owner_requested=is_owner_sender, privileged=is_privileged_preview),
                             _bot_module.main_loop
                         )
                     else:
                         try:
                             loop = asyncio.get_event_loop()
                             if loop.is_running():
-                                asyncio.create_task(_bot_module._async_handle_direct_tg_post(bot, accid, dc_chat_id, post_username, target_post_id, msg.id, owner_requested=is_owner_sender))
+                                asyncio.create_task(_bot_module._async_handle_direct_tg_post(bot, accid, dc_chat_id, post_username, target_post_id, msg.id, owner_requested=is_owner_sender, privileged=is_privileged_preview))
                             else:
-                                loop.run_until_complete(_bot_module._async_handle_direct_tg_post(bot, accid, dc_chat_id, post_username, target_post_id, msg.id, owner_requested=is_owner_sender))
+                                loop.run_until_complete(_bot_module._async_handle_direct_tg_post(bot, accid, dc_chat_id, post_username, target_post_id, msg.id, owner_requested=is_owner_sender, privileged=is_privileged_preview))
                         except RuntimeError:
-                            asyncio.run(_bot_module._async_handle_direct_tg_post(bot, accid, dc_chat_id, post_username, target_post_id, msg.id, owner_requested=is_owner_sender))
+                            asyncio.run(_bot_module._async_handle_direct_tg_post(bot, accid, dc_chat_id, post_username, target_post_id, msg.id, owner_requested=is_owner_sender, privileged=is_privileged_preview))
 
     # Only relay group messages
     try:

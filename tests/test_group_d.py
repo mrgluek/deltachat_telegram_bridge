@@ -183,6 +183,7 @@ class RichPostCleanupTests(DbTest):
         # direct-post previews read only Channel entities (group A); keep msg.chat attributes
         entity = MagicMock(spec=Channel)
         entity.username, entity.title = msg.chat.username, msg.chat.title
+        client.get_input_entity = AsyncMock(return_value="peer")
         client.get_entity = AsyncMock(return_value=entity)
         client.get_messages = AsyncMock(return_value=msg)
         stack.enter_context(patch.object(bot, "userbot_client", client))

@@ -451,7 +451,7 @@ async def reconcile_channel_detailed(chan: dict, force: bool = False, hint=None)
                 def __init__(self, message, cid):
                     self.message = message
                     self.chat_id = cid
-            if await _bot_module._queue_userbot_event(tg_id, 'new', MockEvent(msg, tg_id)):
+            if (await _bot_module._queue_userbot_event(tg_id, 'new', MockEvent(msg, tg_id))) is not False:   # False = dropped, queue full
                 queued += 1
 
     if recover is not None:
@@ -881,7 +881,7 @@ async def _queue_userbot_event(tg_channel_id: int, event_type: str, event_data: 
     """Queue a channel event to process it sequentially."""
     global _channel_queues, _channel_workers
     if not _is_bridged_userbot_chat(tg_channel_id, event_data):
-        return False
+        return None   # not ours: ignored (only a full queue returns False, "dropped")
     if tg_channel_id not in _channel_queues:
         _channel_queues[tg_channel_id] = asyncio.Queue()
     if _channel_queues[tg_channel_id].qsize() >= USERBOT_QUEUE_MAX:

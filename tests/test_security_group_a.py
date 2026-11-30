@@ -89,10 +89,12 @@ class TestPinnedOwner(TempDatabaseTest):
                 self.assertEqual(dc_helpers._is_dc_admin(self.dc, 1, 7), fp == FP40)
                 self.assertEqual(database.is_authorized_sender(EMAIL, fp), fp == FP40)
 
-    def test_no_pin_keeps_legacy_email_owner(self):
+    def test_no_pin_no_longer_matches_the_owner_by_address(self):
+        # 2.40.0: an address alone is not an identity. The owner of an address-only deploy binds the
+        # key once with /initadmin (see test_audit_security.TestInitadminMigration).
         database.set_config("admin_dc_fingerprint", "")
-        self.assertTrue(dc_helpers._is_dc_admin(self.dc, 1, 7))
-        self.assertTrue(database.is_authorized_sender(EMAIL))
+        self.assertFalse(dc_helpers._is_dc_admin(self.dc, 1, 7))
+        self.assertTrue(database.is_authorized_sender(EMAIL))   # notices still reach the stored address
 
     def test_authorization_requires_exact_fingerprint_token(self):
         for value in ("0" + FP40, FP40 + "0", "not-a-key" + FP40):
@@ -185,6 +187,7 @@ class TestDirectPostEntities(TempDatabaseTest):
             with self.subTest(entity=type(entity).__name__, bridged=bridged, owner=owner, allowed=allowed):
                 dc_events._preview_entities.clear()
                 client = MagicMock()
+                client.get_input_entity = AsyncMock(return_value="peer")
                 client.get_entity = AsyncMock(return_value=entity)
                 client.get_messages = AsyncMock(return_value=None)
                 with patch.object(types, "Channel", Channel), patch.object(types, "User", User), \

@@ -206,9 +206,16 @@ def initadmin_command(bot, accid, event):
     admin_email = database.get_admin_email()
     admin_fp = database.get_admin_fingerprint()
 
-    if admin_email or admin_fp:
+    if admin_fp:
         _dc_reply_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ Admin is already set. Use `set_admin.py` on the server to change."))
         return
+    if admin_email:
+        # An owner set by address only (before 2.40.0 that was enough): the key is bound now, once,
+        # by a message from that address
+        sender_addr = (bot.rpc.get_contact(accid, msg.from_id).address or "").strip().lower()
+        if sender_addr != admin_email:
+            _dc_reply_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ Admin is already set. Use `set_admin.py` on the server to change."))
+            return
     if database.get_config("admin_tg_id"):
         _dc_reply_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ The bot already has an owner (set in Telegram). Use `set_admin.py` on the server to set the Delta Chat admin."))
         return
