@@ -1,6 +1,7 @@
 import asyncio
 import os
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -14,7 +15,6 @@ import security
 import userbot
 from rpc_proxy import RpcProxy
 
-TEST_DB = "test_dedup_and_rpc.db"
 
 
 class TestUserbotDoesNotClaimGroupMessages(unittest.TestCase):
@@ -22,7 +22,10 @@ class TestUserbotDoesNotClaimGroupMessages(unittest.TestCase):
     the mark is shared with the Bot API handlers, which then dropped the message."""
 
     def setUp(self):
-        database.DB_PATH = TEST_DB
+        self._tmp = tempfile.TemporaryDirectory()
+        self._orig_db = database.DB_PATH
+        database.close_db()
+        database.DB_PATH = os.path.join(self._tmp.name, "dedup.db")
         database.init_db()
         security._processed_tg_msgs.clear()
         self._orig = (bot.userbot_client, bot.dc_bot_instance, bot.dc_accid)
@@ -34,9 +37,9 @@ class TestUserbotDoesNotClaimGroupMessages(unittest.TestCase):
     def tearDown(self):
         bot.userbot_client, bot.dc_bot_instance, bot.dc_accid = self._orig
         security._processed_tg_msgs.clear()
-        for suffix in ("", "-wal", "-shm"):
-            if os.path.exists(TEST_DB + suffix):
-                os.remove(TEST_DB + suffix)
+        database.close_db()
+        database.DB_PATH = self._orig_db
+        self._tmp.cleanup()
 
     def _event(self, chat_id, msg_id, username=None):
         event = MagicMock()

@@ -9,6 +9,13 @@ export GIT_TERMINAL_PROMPT=0
 # only what was explicitly released reaches the server. In .env.local:
 #   UPDATE_REF=v2.30.0   stay on that release (roll back; empty = newest again)
 #   UPDATE_REF=master    follow a branch instead, as before releases
+#   HEALTH_WAIT=60       seconds to wait after a deploy before checking that the container runs
+#   VERIFY_TAGS=1        deploy only a release whose signature checks out (git verify-tag; a
+#                        branch target is checked with git verify-commit). Without it anyone who
+#                        can push a vX.Y.Z tag to GitHub or to the mirror gets code run here.
+#   ALLOWED_SIGNERS=/path/allowed_signers   for SSH-signed tags (git config gpg.format ssh):
+#                        the file listing the keys that may sign releases. GPG-signed tags are
+#                        checked against the deploy user's own keyring.
 # A tag that was moved on the remote makes the fetch fail ("would clobber
 # existing tag"): released versions do not change, so check before deleting
 # the local tag.
@@ -56,6 +63,41 @@ else
     fail "Both GitHub and Forgejo are unreachable (or a release tag was moved, see above)!"
 fi
 
+# --- CONTAINER HEALTH ---
+# State of the bridge container: "<id> <running> <restarting> <restart count>", or nothing.
+# The last id and count are kept in HEALTH_STATE_FILE (untracked and git-ignored, in this directory,
+# so `git reset --hard` leaves it alone) to see whether the restart count grew since the last run.
+HEALTH_STATE_FILE="${HEALTH_STATE_FILE:-.update_health_state}"
+container_state() {
+    local cid
+    cid=$(docker compose ps -q bridge 2>/dev/null | head -n 1)
+    [ -n "$cid" ] && docker inspect -f '{{.Id}} {{.State.Running}} {{.State.Restarting}} {{.RestartCount}}' "$cid" 2>/dev/null
+}
+record_container_state() {
+    local st
+    st=$(container_state || true)
+    [ -n "$st" ] && echo "${st%% *} ${st##* }" > "$HEALTH_STATE_FILE"
+    return 0
+}
+check_container_health() {
+    local st last last_id last_count
+    st=$(container_state || true)
+    last=$(cat "$HEALTH_STATE_FILE" 2>/dev/null || true)
+    last_id=${last%% *}
+    last_count=${last##* }
+    # shellcheck disable=SC2086
+    set -- $st
+    record_container_state
+    if [ -z "$st" ] || [ "$2" != "true" ] || [ "$3" != "false" ]; then
+        docker compose logs --tail 30 bridge 2>&1 || true
+        fail "The container is not running or is restarting (id/running/restarting/restarts: ${st:-not found}). Roll back with UPDATE_REF=<previous tag> in .env.local."
+    fi
+    if [ -n "$last" ] && [ "$1" = "$last_id" ] && [ "$4" -gt "${last_count:-0}" ]; then
+        docker compose logs --tail 30 bridge 2>&1 || true
+        fail "The container restarted ${last_count} -> $4 times since the last run ($1). Roll back with UPDATE_REF=<previous tag> in .env.local."
+    fi
+}
+
 # --- WHAT TO DEPLOY ---
 if [ -z "$UPDATE_REF" ]; then
     TAG=$(git tag -l 'v*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1 || true)
@@ -86,14 +128,36 @@ if [ "$LOCAL" != "$REMOTE" ] || [ "$FORCE" = true ]; then
     if [ "$FORCE" = true ]; then
         echo "🔄 Force update requested."
     else
+        if [ "$VERIFY_TAGS" = "1" ]; then
+            # The same check whichever remote the release came from
+            case "$TARGET" in
+                refs/tags/*) VERIFY_CMD=(verify-tag "$TARGET") ;;
+                *) VERIFY_CMD=(verify-commit "$REMOTE") ;;
+            esac
+            if [ -n "$ALLOWED_SIGNERS" ]; then
+                git -c "gpg.ssh.allowedSignersFile=$ALLOWED_SIGNERS" "${VERIFY_CMD[@]}" >/dev/null 2>&1 || fail "Signature check failed for $WHAT: not deploying."
+            else
+                git "${VERIFY_CMD[@]}" >/dev/null 2>&1 || fail "Signature check failed for $WHAT: not deploying."
+            fi
+            echo "🔏 Signature of $WHAT verified."
+        fi
         echo "🆕 Deploying $WHAT..."
         git reset --hard "$REMOTE"
     fi
     docker compose up -d --build
     docker image prune -f
-    echo "✅ Updated, restarted, and cleaned up old images: $(git describe --tags --always)."
+    # A container that exits at once (a bad image, a permission problem) is restarted in a loop by
+    # `restart: unless-stopped`; `up -d` still succeeds. Take the state now as the baseline, wait,
+    # then run the same check as every other run.
+    record_container_state
+    sleep "${HEALTH_WAIT:-60}"
+    check_container_health "after the update"
+    echo "✅ Updated, restarted, and cleaned up old images: $(git describe --tags --always). Container is running."
 else
-    echo "✅ Already on $WHAT (via $ACTIVE_REMOTE). Use -f to force rebuild."
+    # The same check on every run: without it the next cron run would report success for a
+    # bridge that is still restarting in a loop.
+    check_container_health "on this run"
+    echo "✅ Already on $WHAT (via $ACTIVE_REMOTE), container is running. Use -f to force rebuild."
 fi
 
 hc_ping

@@ -137,6 +137,126 @@ _is_starting_userbot = False
 _is_syncing_userbot = False
 
 
+# --- Dialog index: one GetDialogs pass instead of two calls per channel -------------------------
+#
+# Reconciliation used to resolve every channel (GetChannels) and then fetch its newest message
+# (GetHistory): 2 MTProto calls per channel per pass, 400 per pass at 200 channels. The dialog list
+# carries both the entity and the id of the newest message, 100 dialogs per request, so one pass
+# costs ceil(dialogs / 100) calls plus one history fetch for each channel that really has new posts.
+
+DIALOG_INDEX_MAX_DIALOGS = 2000   # upper bound of dialogs read per pass (20 requests)
+DIALOG_INDEX_TIMEOUT = 90.0
+
+
+class DialogIndex:
+    """Joined channels of the userbot account: marked id / username -> (entity, newest message id)."""
+
+    def __init__(self):
+        self.by_id: dict = {}
+        self.by_username: dict = {}
+
+    def lookup(self, chan: dict):
+        tg_id = chan.get('tg_channel_id')
+        hit = None
+        if tg_id:
+            hit = self.by_id.get(tg_id)
+            if hit is None:
+                try:
+                    for variant in database._normalize_tg_id_variants(tg_id):
+                        hit = self.by_id.get(variant)
+                        if hit is not None:
+                            break
+                except Exception:
+                    pass
+        if hit is None and chan.get('tg_channel_username'):
+            key = self.by_username.get(chan['tg_channel_username'].lstrip('@').lower())
+            hit = self.by_id.get(key) if key is not None else None
+        return hit
+
+
+async def _load_dialog_index() -> Optional[DialogIndex]:
+    """Read the userbot's dialogs once. None if that fails (callers then fall back per channel)."""
+    import bot as _bot_module
+    client = _bot_module.userbot_client
+    if not (client and client.is_connected()):
+        return None
+    try:
+        dialogs = await asyncio.wait_for(client.get_dialogs(limit=DIALOG_INDEX_MAX_DIALOGS), timeout=DIALOG_INDEX_TIMEOUT)
+    except Exception as e:
+        logger.warning(f"Reconciliation: could not read the dialog list: {_short_error(e)}")
+        return None
+    pages = max(1, -(-len(dialogs or []) // 100))
+    logger.info(f"Reconciliation: read {len(dialogs or [])} dialogs of the userbot account in about {pages} GetDialogs request(s)")
+    index = DialogIndex()
+    for d in dialogs or []:
+        entity = getattr(d, 'entity', None)
+        if entity is None or type(entity).__name__ not in ('Channel', 'Chat', 'User'):
+            continue
+        top = 0
+        try:
+            top = int(getattr(getattr(d, 'dialog', None), 'top_message', 0) or getattr(getattr(d, 'message', None), 'id', 0) or 0)
+        except Exception:
+            top = 0
+        marked = getattr(d, 'id', None)
+        if marked is None:
+            continue
+        index.by_id[marked] = (entity, top)
+        uname = getattr(entity, 'username', None)
+        if uname:
+            index.by_username[uname.lower()] = marked
+    return index
+
+
+# Per-channel backoff after a failed resolve/fetch: 3 min, 6 min, ... up to 1 h, so a dead channel
+# no longer costs the same lookups (GetChannels + ResolveUsername + CheckChatInvite) on every pass.
+RECONCILE_BACKOFF_BASE = 180
+RECONCILE_BACKOFF_MAX = 3600
+_reconcile_backoff: dict = {}   # channel key -> (consecutive failures, retry not before time.time())
+
+
+def _backoff_active(key, now=None) -> bool:
+    entry = _reconcile_backoff.get(key)
+    return bool(entry) and (now or time.time()) < entry[1]
+
+
+def _backoff_note(key, failed: bool, now=None) -> None:
+    if not failed:
+        _reconcile_backoff.pop(key, None)
+        return
+    fails = (_reconcile_backoff.get(key) or (0, 0))[0] + 1
+    delay = min(RECONCILE_BACKOFF_BASE * (2 ** (fails - 1)), RECONCILE_BACKOFF_MAX)
+    _reconcile_backoff[key] = (fails, (now or time.time()) + delay)
+
+
+# Subscriber counts (GetFullChannel) are refreshed in a rolling way: every channel once an hour,
+# a few per reconciliation pass, instead of all of them back to back.
+STATS_REFRESH_INTERVAL = 3600
+STATS_REFRESH_PASSES_PER_INTERVAL = 20   # a 3-minute pass: 20 passes per hour
+_stats_refreshed_at: dict = {}           # channel db id -> time.time() of the last refresh
+
+
+async def _refresh_due_channel_stats(channels: list, index: Optional[DialogIndex], now=None) -> int:
+    """Refresh the stats of the channels that are due, at most ceil(N / 20) per call. Returns how many."""
+    import bot as _bot_module
+    if index is None:
+        return 0
+    now = now or time.time()
+    due = [c for c in channels if c.get('id') and now - _stats_refreshed_at.get(c['id'], 0) >= STATS_REFRESH_INTERVAL and index.lookup(c)]
+    due.sort(key=lambda c: _stats_refreshed_at.get(c['id'], 0))
+    limit = max(3, -(-len(channels) // STATS_REFRESH_PASSES_PER_INTERVAL))
+    done = 0
+    for chan in due[:limit]:
+        _stats_refreshed_at[chan['id']] = now
+        entity, _top = index.lookup(chan)
+        try:
+            await _bot_module.update_tg_channel_stats(chan['id'], entity)
+        except Exception as e:
+            logger.debug(f"Stats refresh failed for channel {chan.get('id')}: {_short_error(e)}")
+        done += 1
+        await asyncio.sleep(2.0)
+    return done
+
+
 async def _resolve_userbot_entity(tg_id: int | None = None, username: str | None = None, invite_link: str | None = None):
     """Robustly resolve a Telethon entity with fallbacks: numeric ID -> @username -> invite link."""
     import bot as _bot_module
@@ -202,8 +322,11 @@ async def reconcile_channel(chan: dict, force: bool = False) -> tuple[int, int]:
     return res.queued, res.missed
 
 
-async def reconcile_channel_detailed(chan: dict, force: bool = False) -> ReconcileResult:
-    """reconcile_channel() with the full outcome (cap, fetch error, stale count)."""
+async def reconcile_channel_detailed(chan: dict, force: bool = False, hint=None) -> ReconcileResult:
+    """reconcile_channel() with the full outcome (cap, fetch error, stale count).
+
+    hint is (entity, newest message id) from the dialog index: the channel is then known to be
+    joined and neither the entity lookup nor the "newest post" fetch is needed."""
     import bot as _bot_module
     if not (_bot_module.userbot_client and _bot_module.userbot_client.is_connected()):
         return ReconcileResult()
@@ -217,7 +340,11 @@ async def reconcile_channel_detailed(chan: dict, force: bool = False) -> Reconci
     if not dc_chat_id:
         return ReconcileResult()
 
-    entity = await _resolve_userbot_entity(tg_id, username, invite_link)
+    hinted_latest = None
+    if hint is not None:
+        entity, hinted_latest = hint
+    else:
+        entity = await _resolve_userbot_entity(tg_id, username, invite_link)
     if not entity:
         desc = f"@{username}" if username else str(tg_id)
         logger.warning(f"Reconciliation: Could not resolve entity for channel {desc} (ID: {tg_id})")
@@ -225,7 +352,7 @@ async def reconcile_channel_detailed(chan: dict, force: bool = False) -> Reconci
 
     # Auto-join if userbot is not a member (so that MTProto live updates start arriving)
     is_user_or_bot = getattr(entity, 'bot', False) or (type(entity).__name__ in ('User', 'InputPeerUser', 'PeerUser'))
-    if not is_user_or_bot and getattr(entity, 'left', True):
+    if hint is None and not is_user_or_bot and getattr(entity, 'left', True):
         try:
             if JoinChannelRequest:
                 logger.info(f"Reconciliation: Userbot auto-joining channel {username or tg_id}...")
@@ -258,21 +385,26 @@ async def reconcile_channel_detailed(chan: dict, force: bool = False) -> Reconci
 
     last_id = _get_cached_last_msg_id(tg_id)
 
-    # Fetch latest post
-    try:
-        history = await asyncio.wait_for(_bot_module.userbot_client.get_messages(entity, limit=1), timeout=15.0)
-    except Exception as e:
-        err_str = str(e)
-        if any(k in err_str for k in _ACCESS_REVOKED_MARKERS):
-            asyncio.create_task(_handle_channel_access_revoked(tg_id or username, reason=err_str))
-        logger.warning(f"Reconciliation: Failed to get latest message for channel {username or tg_id}: {_short_error(e)}")
-        return ReconcileResult(error=_short_error(e))
+    if hinted_latest is not None:
+        latest_id = hinted_latest   # the dialog list already told us the newest message id
+        if latest_id <= 0:
+            return ReconcileResult()
+    else:
+        # Fetch latest post
+        try:
+            history = await asyncio.wait_for(_bot_module.userbot_client.get_messages(entity, limit=1), timeout=15.0)
+        except Exception as e:
+            err_str = str(e)
+            if any(k in err_str for k in _ACCESS_REVOKED_MARKERS):
+                asyncio.create_task(_handle_channel_access_revoked(tg_id or username, reason=err_str))
+            logger.warning(f"Reconciliation: Failed to get latest message for channel {username or tg_id}: {_short_error(e)}")
+            return ReconcileResult(error=_short_error(e))
 
-    if not history:
-        return ReconcileResult()
+        if not history:
+            return ReconcileResult()
 
-    latest_msg = history[0]
-    latest_id = latest_msg.id
+        latest_msg = history[0]
+        latest_id = latest_msg.id
 
     if last_id <= 0:
         # Initialize last_id to the latest post if not initialized yet
@@ -282,6 +414,10 @@ async def reconcile_channel_detailed(chan: dict, force: bool = False) -> Reconci
 
     # Posts already waiting in the channel queue are not "missed".
     floor_id = max(last_id, _queued_floor(tg_id))
+    recover = _recovery_floor(tg_id)
+    drop_gen = _drop_generation.get(_chan_key(tg_id), 0)
+    if recover is not None:
+        floor_id = min(floor_id, recover)   # posts dropped from a full queue: start below the gap
     if latest_id <= floor_id:
         return ReconcileResult()
 
@@ -318,9 +454,16 @@ async def reconcile_channel_detailed(chan: dict, force: bool = False) -> Reconci
                 def __init__(self, message, cid):
                     self.message = message
                     self.chat_id = cid
-            await _bot_module._queue_userbot_event(tg_id, 'new', MockEvent(msg, tg_id))
-            queued += 1
+            if (await _bot_module._queue_userbot_event(tg_id, 'new', MockEvent(msg, tg_id))) is not False:   # False = dropped, queue full
+                queued += 1
 
+    if recover is not None:
+        key = _chan_key(tg_id)
+        if _drop_generation.get(key, 0) == drop_gen:   # no new post was dropped while we fetched
+            if missed_count > fetch_limit and missed_msgs:
+                _dropped_from[key] = max(m.id for m in missed_msgs)   # the gap is longer than one fetch: go on next pass
+            else:
+                _dropped_from.pop(key, None)
     return ReconcileResult(queued=queued, missed=missed_count, capped=missed_count > fetch_limit, stale=stale)
 
 
@@ -412,6 +555,7 @@ async def reconcile_channels_loop():
             if _bot_module.userbot_client and _bot_module.userbot_client.is_connected():
                 channels = database.get_all_channels()
                 stale_channels = []
+                index = await _load_dialog_index()
                 for chan in channels:
                     _reconcile_heartbeat = time.time()
                     if not (_bot_module.userbot_client and _bot_module.userbot_client.is_connected()):
@@ -420,9 +564,14 @@ async def reconcile_channels_loop():
 
                     tg_id = chan.get('tg_channel_id')
                     username = chan.get('tg_channel_username')
+                    hint = index.lookup(chan) if index is not None else None
+                    key = _chan_key(tg_id) if tg_id else (username or chan.get('id'))
+                    if hint is None and _backoff_active(key):
+                        continue   # failed recently: not retried on every pass
                     try:
                         # Bounded, so one hanging Telegram request can't freeze the whole loop.
-                        res = await asyncio.wait_for(reconcile_channel_detailed(chan), timeout=RECONCILE_CHANNEL_TIMEOUT)
+                        res = await asyncio.wait_for(reconcile_channel_detailed(chan, hint=hint), timeout=RECONCILE_CHANNEL_TIMEOUT)
+                        _backoff_note(key, failed=bool(res.error))
                         if res.stale:
                             stale_channels.append(f"@{username}" if username else str(tg_id))
                     except Exception as e:
@@ -430,11 +579,16 @@ async def reconcile_channels_loop():
                         if "NoneType" in err_str or "disconnected" in err_str.lower() or "not connected" in err_str.lower():
                             logger.info(f"Userbot disconnected during channel reconciliation pass for channel {tg_id}: {e}. Aborting pass.")
                             break
+                        _backoff_note(key, failed=True)
                         logger.warning(f"Reconciliation failed for channel {tg_id} (@{username}): {_short_error(e)}")
+                        res = None
 
-                    # Small delay between channels to avoid rate limits
-                    await asyncio.sleep(2.0)
+                    # Small delay between channels that cost Telegram requests (a channel
+                    # answered from the dialog list costs none)
+                    if hint is None or res is None or res.error or res.missed:
+                        await asyncio.sleep(2.0)
 
+                await _refresh_due_channel_stats(channels, index)
                 await _check_live_updates_stall(stale_channels)
 
             # Sleep 3 minutes before checking again
@@ -525,6 +679,7 @@ async def sync_userbot_channels(force=False):
 
         logger.info(f"Starting Userbot sync for account {me.id} (@{getattr(me, 'username', 'N/A')})...")
         channels = database.get_all_channels()
+        index = await _load_dialog_index()
         
         joined_count = 0
         failed_reports = []
@@ -536,6 +691,17 @@ async def sync_userbot_channels(force=False):
             target = f"@{username}" if username else str(tg_id)
 
             try:
+                hit = index.lookup(chan) if index is not None else None
+                if hit is not None:
+                    # Already a member (it is in the dialog list): nothing to resolve. The
+                    # subscriber count is refreshed on a schedule by the reconciliation loop; a
+                    # manual sync refreshes it now, one channel every 2 s.
+                    chan_id = chan.get('id')
+                    if force and chan_id:
+                        _stats_refreshed_at[chan_id] = time.time()
+                        await _bot_module.update_tg_channel_stats(chan_id, hit[0])
+                        await asyncio.sleep(2.0)
+                    continue
                 entity = await _resolve_userbot_entity(tg_id, username, invite_link)
                 if not entity:
                     raise Exception(f"Could not resolve {target} (and no working invite link).")
@@ -549,15 +715,18 @@ async def sync_userbot_channels(force=False):
                         # Update stats after joining
                         chan_id = chan.get('id')
                         if chan_id:
+                            _stats_refreshed_at[chan_id] = time.time()
                             await _bot_module.update_tg_channel_stats(chan_id, entity)
                         # Human-like delay
                         delay = random.uniform(5, 20)
                         await asyncio.sleep(delay)
                 else:
-                    # Already a member, update stats
+                    # A member the dialog list did not show (or no dialog list): update stats, spaced
                     chan_id = chan.get('id')
                     if chan_id:
+                        _stats_refreshed_at[chan_id] = time.time()
                         await _bot_module.update_tg_channel_stats(chan_id, entity)
+                        await asyncio.sleep(2.0)
             except Exception as e:
                 logger.warning(f"Userbot: Could not sync/join channel {target}: {e}")
                 chan_id = chan.get('id', '?')
@@ -685,13 +854,50 @@ def _is_bridged_userbot_chat(chat_id, event):
     return isinstance(username, str) and username.lower() in _bridged_chat_usernames
 
 
+# A flooded public group bridged as a channel must not grow memory without bound: past this many
+# waiting events for one chat further events are dropped. A dropped *new post* is recovered: the
+# lowest dropped id is remembered, and once the queue has drained reconciliation fetches from there
+# (a newer live post advancing the watermark does not hide the gap). Dropped edit and delete events
+# are not recovered.
+USERBOT_QUEUE_MAX = 500
+_queue_overflow_logged: dict = {}
+_dropped_from: dict = {}   # chat key -> the id just below the lowest dropped new post
+_drop_generation: dict = {}   # chat key -> how many new posts were dropped so far (detects drops during a fetch)
+
+
+def _note_dropped_post(tg_channel_id, event_data) -> None:
+    msg_id = getattr(getattr(event_data, 'message', None), 'id', None)
+    if isinstance(msg_id, int) and msg_id > 0:
+        key = _chan_key(tg_channel_id)
+        _dropped_from[key] = min(_dropped_from.get(key, msg_id - 1), msg_id - 1)
+        _drop_generation[key] = _drop_generation.get(key, 0) + 1
+
+
+def _recovery_floor(tg_channel_id):
+    """Where reconciliation must restart for this chat (a gap left by dropped posts), or None.
+    Only once nothing is waiting any more, so posts still in the queue are not queued twice."""
+    key = _chan_key(tg_channel_id)
+    if key in _dropped_from and _channel_pending.get(key, 0) == 0:
+        return _dropped_from[key]
+    return None
+
+
 async def _queue_userbot_event(tg_channel_id: int, event_type: str, event_data: any):
     """Queue a channel event to process it sequentially."""
     global _channel_queues, _channel_workers
     if not _is_bridged_userbot_chat(tg_channel_id, event_data):
-        return
+        return None   # not ours: ignored (only a full queue returns False, "dropped")
     if tg_channel_id not in _channel_queues:
         _channel_queues[tg_channel_id] = asyncio.Queue()
+    if _channel_queues[tg_channel_id].qsize() >= USERBOT_QUEUE_MAX:
+        now = time.time()
+        if now - _queue_overflow_logged.get(tg_channel_id, 0) > 60:
+            _queue_overflow_logged[tg_channel_id] = now
+            logger.warning(f"Userbot queue of chat {tg_channel_id} is full ({USERBOT_QUEUE_MAX} events waiting); dropping new events until it drains. "
+                           f"Dropped posts are fetched again by reconciliation; dropped edits and deletions are not.")
+        if event_type == 'new':
+            _note_dropped_post(tg_channel_id, event_data)
+        return False
     
     if tg_channel_id not in _channel_workers or _channel_workers[tg_channel_id].done():
         worker_task = asyncio.create_task(_channel_queue_worker(tg_channel_id))
@@ -704,6 +910,7 @@ async def _queue_userbot_event(tg_channel_id: int, event_type: str, event_data: 
         if isinstance(msg_id, int) and msg_id > _channel_queued_max.get(key, 0):
             _channel_queued_max[key] = msg_id
     await _channel_queues[tg_channel_id].put((event_type, event_data))
+    return True
 
 
 async def _channel_queue_worker(tg_channel_id: int):
@@ -1020,6 +1227,11 @@ async def start_userbot():
         await asyncio.sleep(1.0)
         
         logger.info("Initializing new Telethon Userbot client...")
+        try:
+            import file_perms
+            file_perms.harden_session_files(_bot_module.USERBOT_SESSION_PATH)   # a full login: owner only
+        except Exception as perm_err:
+            logger.debug(f"Could not tighten the session file mode: {perm_err}")
         _bot_module.userbot_client = TelegramClient(
             _bot_module.USERBOT_SESSION_PATH,
             int(api_id),

@@ -19,6 +19,7 @@ import tempfile
 import time
 
 import database
+import imaging
 from deltachat2 import MsgData
 
 from dc_helpers import FileMsgData
@@ -50,16 +51,10 @@ _TG_STICKER_SUFFIXES = ('.webp', '.tgs', '.webm')
 
 def _sticker_to_webp(file_path):
     """Convert a PNG/JPG sticker to a WEBP that fits 512x512 (Telegram's
-    sticker size) and return the temp file path, or None if it fails."""
+    sticker size) and return the temp file path, or None if it fails (or the
+    image is larger than the pixel limit). Blocking: call it in a thread."""
     try:
-        from PIL import Image
-        tmp_fd, out_path = tempfile.mkstemp(suffix=".webp")
-        os.close(tmp_fd)
-        with Image.open(file_path) as img:
-            img = img.convert("RGBA")  # keep transparency
-            img.thumbnail((512, 512))
-            img.save(out_path, format="WEBP")
-        return out_path
+        return imaging.sticker_to_webp_sync(file_path)
     except Exception as e:
         logger.warning(f"Could not convert sticker {os.path.basename(file_path)} to WEBP: {e}")
         return None
@@ -73,7 +68,7 @@ async def _send_sticker_to_tg(tg_chat_id, dc_chat_id, msg_id, file_path, formatt
     import bot as _bot_module
     converted = None
     if not file_path.lower().endswith(_TG_STICKER_SUFFIXES):
-        converted = _sticker_to_webp(file_path)
+        converted = await asyncio.to_thread(_sticker_to_webp, file_path)
         if not converted:
             return None
     try:

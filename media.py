@@ -29,6 +29,7 @@ from functools import wraps
 from typing import Optional
 
 import database
+import imaging
 
 from security import retry_async
 from rpc_proxy import _get_download_semaphore
@@ -41,6 +42,8 @@ from formatting import (
     _make_teaser,
     _largest_real_photo_size,
     _process_page_blocks,
+    TG_RICH_MAX_IMAGES,
+    TG_RICH_MAX_VIDEOS,
 )
 
 logger = logging.getLogger("tg_dc_bridge")
@@ -56,7 +59,7 @@ async def _safe_download_stream(url, headers, timeout, https_only=False):
     async with _get_download_semaphore():
         async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
             for hop in range(4):
-                if (https_only and urlparse(url).scheme != "https") or not _bot_module._is_safe_telegram_url(url):
+                if (https_only and urlparse(url).scheme != "https") or not await asyncio.to_thread(_bot_module._is_safe_telegram_url, url):
                     raise ValueError("Unsafe Telegram download URL")
                 async with client.stream("GET", url, headers=headers) as response:
                     if response.status_code in (301, 302, 303, 307, 308):
@@ -89,6 +92,29 @@ async def _fetch_telegram_bytes(url, headers, timeout, max_bytes, https_only=Fal
 
 # Only disposable native rich-post inputs live here; cached deliverables stay elsewhere.
 RICH_POST_INTERMEDIATE_DIR = os.path.join(tempfile.gettempdir(), "tg_rich_inputs")
+
+
+def _is_rich_intermediate_file(path) -> bool:
+    """True only for a regular file inside RICH_POST_INTERMEDIATE_DIR (symlinks resolved).
+
+    Rich-post image and video "URLs" are either remote URLs or local files the bridge downloaded
+    itself into that directory. A string scraped from t.me HTML must never be taken as a path to
+    any other local file (the database, the Telegram session): everything outside the directory is
+    treated as a URL, and then rejected by the Telegram host check."""
+    if not isinstance(path, str) or not path or "\x00" in path or path.startswith(("//", "http:", "https:")):
+        return False
+    try:
+        root = os.path.realpath(RICH_POST_INTERMEDIATE_DIR)
+        real = os.path.realpath(path)
+        return os.path.commonpath([real, root]) == root and os.path.isfile(real)
+    except (OSError, ValueError):
+        return False
+
+
+async def _url_is_safe(url: str) -> bool:
+    """_is_safe_telegram_url off the event loop: it resolves the host name (blocking DNS)."""
+    import bot as _bot_module
+    return await asyncio.to_thread(_bot_module._is_safe_telegram_url, url)
 
 
 def sweep_rich_post_intermediates() -> None:
@@ -365,35 +391,24 @@ def _get_channel_avatar_path(dc_chat_id: Optional[int] = None, username: Optiona
 
 
 async def _download_image_to_file(url: str, output_path: str, max_dim: int = 1280, fmt: str = "WEBP", quality: int = 80) -> bool:
-    """Download and optionally optimize an image to a specific path. Supports remote URLs and local file paths."""
+    """Download and optionally optimize an image to a specific path. Supports remote URLs and the
+    bridge's own downloaded files (inside RICH_POST_INTERMEDIATE_DIR only)."""
     import bot as _bot_module
     if not url:
         return False
-    from PIL import Image
-    Image.MAX_IMAGE_PIXELS = 25_000_000  # refuse decompression bombs (default allows ~178 MP)
 
     # 1. Handle local file paths directly
-    if os.path.isfile(url):
+    if _is_rich_intermediate_file(url):
         try:
-            with Image.open(url) as img:
-                if img.mode in ("RGBA", "P"):
-                    img = img.convert("RGB")
-                w, h = img.size
-                if max(w, h) > max_dim:
-                    scale = max_dim / max(w, h)
-                    new_size = (int(w * scale), int(h * scale))
-                    img = img.resize(new_size, Image.Resampling.LANCZOS)
-                if fmt.upper() == "WEBP":
-                    img.save(output_path, format="WEBP", quality=quality, method=3)
-                elif fmt.upper() == "PNG":
-                    img.save(output_path, format="PNG", optimize=True)
-                else:
-                    img.save(output_path, format="JPEG", quality=quality, optimize=True)
-                return True
+            await asyncio.to_thread(imaging.convert_image_sync, url, output_path, max_dim, fmt, quality)
+            return True
+        except imaging.ImageTooLarge as e:
+            logger.warning(f"Refused oversized local image {os.path.basename(url)}: {e}")
+            return False
         except Exception as e:
             logger.warning(f"Failed to process local image {url}: {e}")
             try:
-                shutil.copy2(url, output_path)
+                await asyncio.to_thread(shutil.copy2, url, output_path)
                 return True
             except Exception:
                 return False
@@ -401,7 +416,7 @@ async def _download_image_to_file(url: str, output_path: str, max_dim: int = 128
     if url.startswith('//'):
         url = 'https:' + url
 
-    if not _bot_module._is_safe_telegram_url(url):
+    if not await _url_is_safe(url):
         logger.warning(f"SSRF guard: Rejected unsafe image URL: {url}")
         if os.path.exists(output_path):
             try:
@@ -418,21 +433,11 @@ async def _download_image_to_file(url: str, output_path: str, max_dim: int = 128
         async with _fetch_telegram_bytes(url, headers, 15.0, 20 * 1024 * 1024) as resp:
             if resp is not None and resp.content:
                 try:
-                    with Image.open(io.BytesIO(resp.content)) as img:
-                        if img.mode in ("RGBA", "P"):
-                            img = img.convert("RGB")
-                        w, h = img.size
-                        if max(w, h) > max_dim:
-                            scale = max_dim / max(w, h)
-                            new_size = (int(w * scale), int(h * scale))
-                            img = img.resize(new_size, Image.Resampling.LANCZOS)
-                        if fmt.upper() == "WEBP":
-                            img.save(output_path, format="WEBP", quality=quality, method=3)
-                        elif fmt.upper() == "PNG":
-                            img.save(output_path, format="PNG", optimize=True)
-                        else:
-                            img.save(output_path, format="JPEG", quality=quality, optimize=True)
-                        return True
+                    await asyncio.to_thread(imaging.convert_image_sync, io.BytesIO(resp.content), output_path, max_dim, fmt, quality)
+                    return True
+                except imaging.ImageTooLarge as e:
+                    logger.warning(f"Refused oversized image {url}: {e}")
+                    return False
                 except Exception as e:
                     logger.warning(f"Image processing failed for {url} ({e}), falling back to raw bytes")
                     try:
@@ -452,11 +457,11 @@ async def _download_video_with_limit(url: str, output_path: str, max_bytes: int)
     import bot as _bot_module
     if not url or max_bytes <= 0:
         return False
-    if os.path.isfile(url):
+    if _is_rich_intermediate_file(url):
         try:
             sz = os.path.getsize(url)
             if sz <= max_bytes:
-                shutil.copy2(url, output_path)
+                await asyncio.to_thread(shutil.copy2, url, output_path)
                 return True
             else:
                 logger.info(f"Local video {url} exceeds limit ({sz} > {max_bytes} bytes), skipping")
@@ -468,7 +473,7 @@ async def _download_video_with_limit(url: str, output_path: str, max_bytes: int)
     if url.startswith('//'):
         url = 'https:' + url
 
-    if not _bot_module._is_safe_telegram_url(url):
+    if not await _url_is_safe(url):
         logger.warning(f"SSRF guard: Rejected unsafe video URL: {url}")
         if os.path.exists(output_path):
             try:
@@ -523,11 +528,11 @@ async def _download_image_url(url: str) -> Optional[str]:
     import bot as _bot_module
     if not url:
         return None
-    if os.path.isfile(url):
+    if _is_rich_intermediate_file(url):
         return url
     if url.startswith('//'):
         url = 'https:' + url
-    if not _bot_module._is_safe_telegram_url(url):
+    if not await _url_is_safe(url):
         logger.warning(f"SSRF guard: Rejected unsafe image URL in _download_image_url: {url}")
         return None
     try:
@@ -623,26 +628,26 @@ async def _package_tg_post_webxdc(post: TelegramRichPost, output_xdc_path: str, 
         # 1a. Prioritize existing local Delta Chat channel avatar (only if verified bridged channel)
         local_avatar = _get_channel_avatar_path(dc_chat_id=dc_chat_id, username=post.username)
         if local_avatar:
-            icon_bytes, icon_name = _make_square_icon(local_avatar, max_dim=128, fmt="PNG")
+            icon_bytes, icon_name = await asyncio.to_thread(_make_square_icon, local_avatar, max_dim=128, fmt="PNG")
 
         # 1b. Fallback to author avatar from Telegram (local file downloaded by telethon, or remote URL from web embed)
         if not icon_bytes and post.author_avatar_url:
-            if os.path.isfile(post.author_avatar_url):
-                icon_bytes, icon_name = _make_square_icon(post.author_avatar_url, max_dim=128, fmt="PNG")
+            if _is_rich_intermediate_file(post.author_avatar_url):
+                icon_bytes, icon_name = await asyncio.to_thread(_make_square_icon, post.author_avatar_url, max_dim=128, fmt="PNG")
             else:
                 avatar_tmp = os.path.join(tmp_dir, "avatar_raw")
                 if await _bot_module._download_image_to_file(post.author_avatar_url, avatar_tmp, max_dim=256, fmt="PNG"):
-                    icon_bytes, icon_name = _make_square_icon(avatar_tmp, max_dim=128, fmt="PNG")
+                    icon_bytes, icon_name = await asyncio.to_thread(_make_square_icon, avatar_tmp, max_dim=128, fmt="PNG")
 
         # 1c. Fallback to bot's own avatar (to avoid Telegram copyright issues)
         if not icon_bytes:
             bot_self_avatar = _get_bot_self_avatar_path()
             if bot_self_avatar:
-                icon_bytes, icon_name = _make_square_icon(bot_self_avatar, max_dim=128, fmt="PNG")
+                icon_bytes, icon_name = await asyncio.to_thread(_make_square_icon, bot_self_avatar, max_dim=128, fmt="PNG")
 
         # 1d. Fallback to neutral bridge icon
         if not icon_bytes:
-            icon_bytes = _generate_fallback_bridge_icon()
+            icon_bytes = await asyncio.to_thread(_generate_fallback_bridge_icon)
             icon_name = "icon.png"
 
         # 2. Download Images
@@ -817,23 +822,26 @@ async def _package_tg_post_webxdc(post: TelegramRichPost, output_xdc_path: str, 
             manifest_lines.append(f'icon = "{icon_name}"')
         manifest_content = "\n".join(manifest_lines) + "\n"
 
-        # 10. Package into .xdc ZIP
-        with zipfile.ZipFile(output_xdc_path, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
-            zf.write(index_html_path, arcname="index.html")
-            zf.writestr("manifest.toml", manifest_content)
-            if icon_bytes:
-                zf.writestr(icon_name, icon_bytes)
-            # Write all downloaded images (photos + video posters)
-            for root, _, files in os.walk(images_dir):
-                for f in files:
-                    f_full = os.path.join(root, f)
-                    rel = os.path.relpath(f_full, tmp_dir)
-                    zf.write(f_full, arcname=rel)
-            # Write embedded videos using ZIP_STORED (MP4 is already compressed)
-            for v in embedded_videos:
-                full_vid = v.get("full_path")
-                if full_vid and os.path.exists(full_vid):
-                    zf.write(full_vid, arcname=v["video_path"], compress_type=zipfile.ZIP_STORED)
+        # 10. Package into .xdc ZIP (compression is CPU work: off the event loop)
+        def _write_xdc():
+            with zipfile.ZipFile(output_xdc_path, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+                zf.write(index_html_path, arcname="index.html")
+                zf.writestr("manifest.toml", manifest_content)
+                if icon_bytes:
+                    zf.writestr(icon_name, icon_bytes)
+                # Write all downloaded images (photos + video posters)
+                for root, _, files in os.walk(images_dir):
+                    for f in files:
+                        f_full = os.path.join(root, f)
+                        rel = os.path.relpath(f_full, tmp_dir)
+                        zf.write(f_full, arcname=rel)
+                # Write embedded videos using ZIP_STORED (MP4 is already compressed)
+                for v in embedded_videos:
+                    full_vid = v.get("full_path")
+                    if full_vid and os.path.exists(full_vid):
+                        zf.write(full_vid, arcname=v["video_path"], compress_type=zipfile.ZIP_STORED)
+
+        await asyncio.to_thread(_write_xdc)
 
         return os.path.exists(output_xdc_path) and os.path.getsize(output_xdc_path) > 0
     except Exception as e:
@@ -842,6 +850,15 @@ async def _package_tg_post_webxdc(post: TelegramRichPost, output_xdc_path: str, 
     finally:
         if 'tmp_dir' in locals():
             shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def _https_only(u: str) -> str:
+    """A URL scraped from the t.me embed page: only https:// (or protocol-relative //) is kept.
+    Anything else (a file path, http://, a data: or file: URI) becomes an empty string."""
+    u = html.unescape(u or "").strip()
+    if u.startswith("//"):
+        u = "https:" + u
+    return u if u.lower().startswith("https://") else ""
 
 
 async def _extract_public_tg_post_rich(username: str, post_id: int) -> Optional[TelegramRichPost]:
@@ -871,7 +888,7 @@ async def _extract_public_tg_post_rich(username: str, post_id: int) -> Optional[
             avatar_m = re.search(r'class="tgme_widget_message_user_photo[^"]*"[^>]*>\s*<img src="([^"]+)"', content)
             if not avatar_m:
                 avatar_m = re.search(r'class="tgme_widget_message_user_photo[^"]*"[^>]*style="background-image:url\(\'([^\']+)\'\)"', content)
-            avatar_url = avatar_m.group(1) if avatar_m else ""
+            avatar_url = _https_only(avatar_m.group(1) if avatar_m else "")
 
             # Post Text HTML
             text_m = re.search(r'<div class="tgme_widget_message_text[^"]*js-message_text[^"]*"[^>]*>(.*?)</div>', content, re.DOTALL)
@@ -901,13 +918,10 @@ async def _extract_public_tg_post_rich(username: str, post_id: int) -> Optional[
 
                 v_src_m = re.search(r'<video[^>]*src="([^"]+)"', v_block)
                 v_src = html.unescape(v_src_m.group(1)).strip() if v_src_m else ""
-                if v_src.startswith('//'):
-                    v_src = 'https:' + v_src
+                v_src = _https_only(v_src)
 
                 v_poster_m = re.search(r'background-image:url\(\'([^\']+)\'\)', v_block)
-                v_poster = v_poster_m.group(1).strip() if v_poster_m else ""
-                if v_poster.startswith('//'):
-                    v_poster = 'https:' + v_poster
+                v_poster = _https_only(v_poster_m.group(1).strip() if v_poster_m else "")
                 if v_poster:
                     v_posters.add(v_poster)
 
@@ -916,6 +930,8 @@ async def _extract_public_tg_post_rich(username: str, post_id: int) -> Optional[
 
                 is_too_big = "Media is too big" in v_block or not v_src
 
+                if len(videos) >= TG_RICH_MAX_VIDEOS:
+                    break
                 videos.append(TelegramRichVideo(
                     video_url=v_src,
                     poster_url=v_poster,
@@ -933,10 +949,11 @@ async def _extract_public_tg_post_rich(username: str, post_id: int) -> Optional[
             # Images (excluding video posters to prevent duplicating thumbnails into the photo gallery)
             image_urls = []
             for u in re.findall(r'background-image:url\(\'([^\']+)\'\)', content):
-                if u.startswith('//'):
-                    u = 'https:' + u
-                if 'telegram.org/img/emoji' not in u and u not in v_posters and u != avatar_url and u not in image_urls:
+                u = _https_only(u)
+                if u and 'telegram.org/img/emoji' not in u and u not in v_posters and u != avatar_url and u not in image_urls:
                     image_urls.append(u)
+                    if len(image_urls) >= TG_RICH_MAX_IMAGES:
+                        break
 
             # Views
             views_m = re.search(r'class="tgme_widget_message_views"[^>]*>(.*?)</span>', content)
@@ -1153,7 +1170,7 @@ async def _extract_telethon_rich_message(msg, userbot_client, entity=None, dc_ch
 
         # Also download any photos/videos attached to rich_msg that were not explicitly referenced in blocks
         for pid, pobj in photos_map.items():
-            if pid not in downloaded_photo_ids and userbot_client:
+            if pid not in downloaded_photo_ids and userbot_client and len(image_urls) < TG_RICH_MAX_IMAGES:
                 try:
                     with tempfile.NamedTemporaryFile(suffix='.jpg', delete=False, dir=intermediate_dir) as tmp:
                         p_tmp = tmp.name

@@ -139,9 +139,17 @@ def init_db():
                 CREATE TABLE IF NOT EXISTS polls (
                     poll_id TEXT PRIMARY KEY,
                     tg_chat_id INTEGER,
-                    dc_chat_id INTEGER
+                    dc_chat_id INTEGER,
+                    created_at INTEGER DEFAULT 0
                 )
             ''')
+            # Migration: polls get an age so old ones can be pruned (existing rows start aging now)
+            try:
+                if 'created_at' not in [c[1] for c in cursor.execute("PRAGMA table_info(polls)").fetchall()]:
+                    cursor.execute("ALTER TABLE polls ADD COLUMN created_at INTEGER DEFAULT 0")
+                    cursor.execute("UPDATE polls SET created_at = ?", (int(time.time()),))
+            except Exception:
+                pass
             cursor.execute('CREATE INDEX IF NOT EXISTS idx_tg_msg ON message_map (tg_msg_id, tg_chat_id)')
             cursor.execute('CREATE INDEX IF NOT EXISTS idx_dc_msg ON message_map (dc_msg_id, dc_chat_id)')
             cursor.execute('CREATE INDEX IF NOT EXISTS idx_dc_chat ON message_map (dc_chat_id)')
@@ -755,8 +763,8 @@ def save_poll_context(poll_id: str, tg_chat_id: int, dc_chat_id: int):
         try:
             cursor = conn.cursor()
             cursor.execute(
-                "INSERT OR REPLACE INTO polls (poll_id, tg_chat_id, dc_chat_id) VALUES (?, ?, ?)",
-                (poll_id, tg_chat_id, dc_chat_id)
+                "INSERT OR REPLACE INTO polls (poll_id, tg_chat_id, dc_chat_id, created_at) VALUES (?, ?, ?, ?)",
+                (poll_id, tg_chat_id, dc_chat_id, int(time.time()))
             )
             conn.commit()
         except Exception:
@@ -807,6 +815,19 @@ def get_all_bridges() -> list[tuple]:
             return rows
         finally:
             conn.close()
+
+def get_bridge_message_counts() -> dict:
+    """Relayed message counts of all bridge pairs in one query: {(dc_chat_id, tg_chat_id): count}."""
+    with _lock:
+        conn = _connect()
+        try:
+            rows = conn.execute(
+                "SELECT dc_chat_id, tg_chat_id, COUNT(*) FROM message_map GROUP BY dc_chat_id, tg_chat_id"
+            ).fetchall()
+            return {(r[0], r[1]): r[2] for r in rows}
+        finally:
+            conn.close()
+
 
 def get_bridge_message_count(dc_chat_id: int, tg_chat_id: int) -> int:
     """Return the number of relayed messages for a specific bridge pair."""
@@ -1748,29 +1769,34 @@ def get_all_filter_patterns() -> list[str]:
         finally:
             conn.close()
 
+POLL_RETENTION_DAYS = 30
+
+
 def cleanup_old_records(limit: int = 10000) -> dict[str, int]:
-    """Clean up old message mappings and flush buffered transport stats."""
+    """Clean up old message mappings, polls and media-group rows, and flush buffered transport stats.
+
+    The row cap is one range delete on the rowid (rows older than the newest `limit` rowids), not a
+    scan of the whole table with NOT IN; it is meant to run hourly."""
     flush_transport_stats()
     with _lock:
         conn = _connect()
         try:
             cursor = conn.cursor()
             cursor.execute('''
-                DELETE FROM message_map WHERE rowid NOT IN (
-                    SELECT rowid FROM message_map ORDER BY rowid DESC LIMIT ?
-                )
+                DELETE FROM message_map WHERE rowid <= (SELECT MAX(rowid) FROM message_map) - ?
             ''', (limit,))
             pruned = cursor.rowcount
 
             cursor.execute('''
-                DELETE FROM processed_media_groups WHERE rowid NOT IN (
-                    SELECT rowid FROM processed_media_groups ORDER BY rowid DESC LIMIT ?
-                )
+                DELETE FROM processed_media_groups WHERE rowid <= (SELECT MAX(rowid) FROM processed_media_groups) - ?
             ''', (limit,))
             pruned_pmg = cursor.rowcount
 
+            cursor.execute("DELETE FROM polls WHERE created_at < ?", (int(time.time()) - POLL_RETENTION_DAYS * 86400,))
+            pruned_polls = cursor.rowcount
+
             conn.commit()
-            return {"message_map": pruned, "processed_media_groups": pruned_pmg}
+            return {"message_map": pruned, "processed_media_groups": pruned_pmg, "polls": pruned_polls}
         finally:
             conn.close()
 

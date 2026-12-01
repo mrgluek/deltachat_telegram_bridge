@@ -6,6 +6,22 @@ services:
     container_name: tg_dc_bridge
     init: true
     restart: unless-stopped
+    # Hardening (2.40.0): entrypoint.sh starts as root only to hand ./data to the unprivileged
+    # user (uid 10001) and make it owner-only, then drops every privilege. The root file system is
+    # read-only; scratch files go to ./data/tmp (TMPDIR), emptied at every start.
+    read_only: true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETUID
+      - SETGID
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
     logging:
       driver: json-file
       options:
@@ -17,13 +33,20 @@ services:
       # Optional: set token via env variable, or use initialized db
       # TELEGRAM_TOKEN: "${TELEGRAM_TOKEN}"
       - DB_PATH=/app/data/bridge.db
+      - DATA_DIR=/app/data
+      - TMPDIR=/app/data/tmp
       - USERBOT_SESSION_PATH=/app/data/userbot_session
       - XDG_CONFIG_HOME=/app/data
       - PYTHONUNBUFFERED=1
       - DELETE_DEVICE_AFTER=${DELETE_DEVICE_AFTER:-604800}
       - MAX_ATTACHMENT_SIZE_MB=${MAX_ATTACHMENT_SIZE_MB:-50}
+      - TG_CONCURRENT_UPDATES=${TG_CONCURRENT_UPDATES:-16}
+      - PREVIEW_DAILY_MB=${PREVIEW_DAILY_MB:-1024}
+      - DISPLAY_NAME=${DISPLAY_NAME:-}
+      - STATUS_TEXT=${STATUS_TEXT:-}
     deploy:
       resources:
         limits:
           cpus: '2'
           memory: 2G
+          pids: 1024

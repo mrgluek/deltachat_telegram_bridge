@@ -65,6 +65,7 @@ class TestPreMessageInBridgedChat(_Base):
     def setUp(self):
         super().setUp()
         dc_events._seen_pre_messages.clear()
+        dc_events._not_pre_messages.clear()
 
     def _pre_message_arrives(self, msg):
         self.rpc.get_message.return_value = msg
@@ -140,6 +141,7 @@ class TestOtherMessages(_Base):
     def setUp(self):
         super().setUp()
         dc_events._seen_pre_messages.clear()
+        dc_events._not_pre_messages.clear()
 
     def test_unbridged_pre_message_is_handled_without_download(self):
         self.rpc.get_message.return_value = _msg(chat_id=OTHER, state="Available", text="see t.me/chan/5")

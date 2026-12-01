@@ -7,9 +7,11 @@ go through a function-local `import bot as _bot_module` for the same
 reasons documented in relay.py's module docstring.
 """
 import asyncio
+import collections
 import logging
 import os
 import re
+import threading
 import time
 from dataclasses import dataclass
 from typing import Optional
@@ -19,6 +21,7 @@ import dc_fingerprint
 from deltachat2 import MsgData
 
 from caching import files_are_identical
+from security import _wait_for_global_dc_rate_limit, PRIORITY_GROUP, allow_command_reply
 
 logger = logging.getLogger("tg_dc_bridge")
 
@@ -54,6 +57,7 @@ async def async_update_channels_dc(bot, accid, reply_chat_id, target_channel_id=
     try:
         # Send a starting status message
         target_str = f" channel #{target_channel_id}" if target_channel_id is not None else "s"
+        await _wait_for_global_dc_rate_limit()
         status_msg_id = await asyncio.to_thread(_dc_send_msg_with_stats, bot, accid, reply_chat_id, MsgData(text=f"🔄 Updating{target_str} from Telegram..."))
         if not status_msg_id:
             logger.error("Could not send update status message to DC.")
@@ -282,6 +286,12 @@ def _dc_subadmin_fp(bot, accid, from_id):
         return None
 
 
+def _bot_has_owner() -> bool:
+    """True once the bot has an owner: a Delta Chat key or address, or a Telegram owner id."""
+    return bool(database.get_admin_fingerprint() or database.get_admin_email()
+                or database.get_config("admin_tg_id"))
+
+
 def _is_dc_admin(bot, accid, from_id):
     """Checks if a Delta Chat user is the bot administrator."""
     try:
@@ -308,15 +318,12 @@ def _is_dc_admin(bot, accid, from_id):
             logger.warning(f"Admin fingerprint missing or mismatched for {from_id}")
             return False
 
-        # 3. Email fallback (only used if fingerprint is not configured)
-        stored_email = database.get_config("admin_dc_email")
-        if stored_email and contact:
-            email = contact.address.replace(' ', '').lower()
-            target = stored_email.replace(' ', '').lower()
-            logger.debug(f"Admin check (email): stored={stored_email}, current={email}")
-            if email == target:
-                return True
-                
+        # 3. No fingerprint configured: nobody is the admin. An address alone is not an identity
+        # (before 2.40.0 an owner set by address only was matched by it). The owner of such a
+        # deploy binds the key once with /initadmin from that address (see initadmin_command).
+        if database.get_config("admin_dc_email"):
+            logger.debug("Admin check: the owner is set by address only; a key must be bound with /initadmin")
+
     except Exception as e:
         logger.error(f"Error during admin verification: {e}")
         
@@ -333,6 +340,200 @@ def _dc_send_msg_with_stats(bot, accid, chat_id, msg_data):
     except Exception as e:
         logger.error(f"Failed to send DC message to chat {chat_id} on account {accid}: {e}")
         raise e
+
+
+# --- Command replies -------------------------------------------------------------------------
+#
+# Handlers run on the single Delta Chat event thread, which must never wait for a send slot (all
+# DC -> Telegram relaying stops while it does). A reply is therefore handed to the main event loop
+# and the handler returns at once. Non-privileged replies are bounded three ways: a per-sender
+# command limit (security.allow_command), a global command-reply budget (security.allow_command_reply)
+# and a cap on replies waiting for a slot. The owner and sub-admins skip the global budget and are
+# never dropped for it.
+DC_REPLY_SLOT_TIMEOUT = 60.0        # a scheduled reply gives up waiting for a send slot after this long
+DC_REPLY_MAX_PENDING = 100          # replies waiting for a slot (non-privileged ones are dropped beyond this)
+DC_REPLY_PRIVILEGED_MAX_PENDING = 500
+
+_reply_pending = 0
+_reply_pending_lock = threading.Lock()
+_reply_context = threading.local()   # the command being handled on this thread: (bot, accid, sender id)
+
+
+class reply_context:
+    """Marks the command the current thread is answering, so that replies can tell whether the
+    sender is the owner or a sub-admin (looked up only if the global budget is used up)."""
+
+    def __init__(self, bot, accid, from_id):
+        self.value = (bot, accid, from_id, None)
+
+    def __enter__(self):
+        self.prev = getattr(_reply_context, "value", None)
+        _reply_context.value = self.value
+        return self
+
+    def __exit__(self, *a):
+        _reply_context.value = self.prev
+
+
+PRIVILEGE_CACHE_TTL = 60.0
+_PRIVILEGE_CACHE_MAX = 2000
+_privilege_cache: dict = {}          # (accid, contact id) -> (is owner or sub-admin, expires monotonic)
+_privilege_lock = threading.Lock()
+
+
+def cached_privilege(accid, from_id):
+    """True/False if the sender's privilege was looked up in the last minute, else None. No RPC."""
+    with _privilege_lock:
+        hit = _privilege_cache.get((accid, from_id))
+    if hit and hit[1] > time.monotonic():
+        return hit[0]
+    return None
+
+
+def is_privileged_sender(bot, accid, from_id) -> bool:
+    """Owner or Delta Chat sub-admin (matched by key). Costs a few RPCs on a miss; the answer is
+    kept for PRIVILEGE_CACHE_TTL seconds so commands and replies of one contact pay for it once."""
+    import bot as _bot_module
+    known = cached_privilege(accid, from_id)
+    if known is not None:
+        return known
+    try:
+        known = bool(_bot_module._is_dc_admin(bot, accid, from_id) or _bot_module._dc_subadmin_fp(bot, accid, from_id))
+    except Exception:
+        return False
+    with _privilege_lock:
+        if len(_privilege_cache) >= _PRIVILEGE_CACHE_MAX:
+            _privilege_cache.clear()
+        _privilege_cache[(accid, from_id)] = (known, time.monotonic() + PRIVILEGE_CACHE_TTL)
+    return known
+
+
+def _current_sender_privileged() -> bool:
+    ctx = getattr(_reply_context, "value", None)
+    if not ctx:
+        return False
+    bot, accid, from_id, known = ctx
+    if known is None:
+        known = is_privileged_sender(bot, accid, from_id)
+        _reply_context.value = (bot, accid, from_id, known)
+    return known
+
+
+def _remove_files(cleanup) -> None:
+    """Delete the temporary file(s) a reply was carrying."""
+    for path in ([cleanup] if isinstance(cleanup, str) else (cleanup or ())):
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
+async def _dc_send_async(bot, accid, chat_id, msg_data):
+    """A reply from async code: wait for a send slot on the loop, send in a thread, return the id."""
+    import bot as _bot_module
+    await _wait_for_global_dc_rate_limit(PRIORITY_GROUP)
+    return await asyncio.to_thread(_bot_module._dc_send_msg_with_stats, bot, accid, chat_id, msg_data)
+
+
+async def _scheduled_reply(bot, accid, chat_id, msg_data, privileged, cleanup=None):
+    """One queued reply: wait for a send slot, send, then delete the file it carried (also when
+    the reply is dropped, times out or fails)."""
+    global _reply_pending
+    import bot as _bot_module
+    try:
+        try:
+            await asyncio.wait_for(_wait_for_global_dc_rate_limit(PRIORITY_GROUP),
+                                   timeout=None if privileged else DC_REPLY_SLOT_TIMEOUT)
+        except asyncio.TimeoutError:
+            logger.warning(f"Command reply to chat {chat_id} dropped: no send slot within {DC_REPLY_SLOT_TIMEOUT:.0f}s")
+            return
+        await asyncio.to_thread(_bot_module._dc_send_msg_with_stats, bot, accid, chat_id, msg_data)
+    except Exception as e:
+        logger.warning(f"Command reply to chat {chat_id} failed: {e}")
+    finally:
+        _remove_files(cleanup)
+        with _reply_pending_lock:
+            _reply_pending -= 1
+
+
+# Replies to one chat go out in the order they were made: one worker per chat takes them from a
+# queue (touched only on the loop thread). Different chats still proceed independently.
+_chat_reply_queues: dict = {}
+_chat_reply_tasks: set = set()
+
+
+async def _chat_reply_worker(chat_id, q):
+    global _reply_pending
+    try:
+        while q:
+            await _scheduled_reply(*q.popleft())
+    finally:
+        # (cancelled at shutdown: the replies still queued are dropped, their files removed)
+        while q:
+            item = q.popleft()
+            _remove_files(item[5])
+            with _reply_pending_lock:
+                _reply_pending -= 1
+        _chat_reply_queues.pop(chat_id, None)
+
+
+async def _enqueue_reply(bot, accid, chat_id, msg_data, privileged, cleanup):
+    item = (bot, accid, chat_id, msg_data, privileged, cleanup)
+    q = _chat_reply_queues.get(chat_id)
+    if q is not None:
+        q.append(item)
+        return
+    q = _chat_reply_queues[chat_id] = collections.deque([item])
+    task = asyncio.get_running_loop().create_task(_chat_reply_worker(chat_id, q))
+    _chat_reply_tasks.add(task)
+    task.add_done_callback(_chat_reply_tasks.discard)
+
+
+def _dc_reply_with_stats(bot, accid, chat_id, msg_data, cleanup=None):
+    """Answer a command from a Delta Chat handler thread without blocking it.
+
+    With the main loop running the reply is queued there (fire and forget, returns None) and goes
+    through the global send limiter like every other send, in order per chat. Without a running
+    loop (tests, start-up) or on the loop thread itself it is sent at once and the id returned.
+
+    `cleanup` is a temporary file (or a list of them) that the message carries: the reply may be
+    sent long after this function returns, so the file is deleted here only when nothing was
+    queued, otherwise after the send (or the drop) inside the queued reply. The caller must not
+    delete it."""
+    global _reply_pending
+    import bot as _bot_module
+    queued = False
+    try:
+        loop = getattr(_bot_module, "main_loop", None)
+        try:
+            on_loop_thread = asyncio.get_running_loop() is loop
+        except RuntimeError:
+            on_loop_thread = False
+        is_running = getattr(loop, "is_running", None)
+        if not (callable(is_running) and is_running()) or on_loop_thread:
+            return _bot_module._dc_send_msg_with_stats(bot, accid, chat_id, msg_data)
+
+        privileged = _current_sender_privileged()   # cached for a minute; the owner and sub-admins are never dropped
+        if not privileged and not allow_command_reply():
+            logger.info(f"Command reply to chat {chat_id} dropped: global command-reply budget used up")
+            return None
+        with _reply_pending_lock:
+            limit = DC_REPLY_PRIVILEGED_MAX_PENDING if privileged else DC_REPLY_MAX_PENDING
+            if _reply_pending >= limit:
+                logger.info(f"Command reply to chat {chat_id} dropped: {_reply_pending} replies already waiting")
+                return None
+            _reply_pending += 1
+        try:
+            asyncio.run_coroutine_threadsafe(_enqueue_reply(bot, accid, chat_id, msg_data, privileged, cleanup), loop)
+            queued = True
+        except RuntimeError:
+            with _reply_pending_lock:
+                _reply_pending -= 1
+            return _bot_module._dc_send_msg_with_stats(bot, accid, chat_id, msg_data)
+        return None
+    finally:
+        if not queued:
+            _remove_files(cleanup)
 
 
 async def _userbot_leave_chat(tg_chat_id: int):

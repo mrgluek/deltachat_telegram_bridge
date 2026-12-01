@@ -22,3 +22,4 @@ PERMISSIONS.md
 .env*
 data/
 
+.update_health_state

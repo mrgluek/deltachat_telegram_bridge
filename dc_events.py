@@ -22,7 +22,10 @@ same pattern as the rest of this refactor.
 """
 import asyncio
 import collections
+import contextvars
+import heapq
 import html
+import json
 import logging
 import os
 import re
@@ -39,8 +42,8 @@ from telegram import ReactionTypeEmoji
 from formatting import TelegramRichPost, get_dc_help_text, _truncate, _format_telegram_entities
 from caching import _get_content_hash
 from media import _extract_telethon_rich_message, _with_rich_post_inputs
-from dc_helpers import async_update_channels_dc, _get_tg_chat_desc
-from security import filtered_sender_fp, _wait_for_global_dc_rate_limit, _is_rate_limited, DC_FALLBACK_PATTERN, _consume_bot_initiated_delete, _is_deletion_rate_limited, DELETE_SYNC_MAX, DELETE_SYNC_WINDOW
+from dc_helpers import async_update_channels_dc, _get_tg_chat_desc, _dc_reply_with_stats, _parse_chat_info_is_private, reply_context, is_privileged_sender, cached_privilege
+from security import allow_command_reply, _rate_limit_exceeded, allow_command as security_allow_command, owner_notice_allowed, filtered_sender_fp, _wait_for_global_dc_rate_limit, _is_rate_limited, DC_FALLBACK_PATTERN, _consume_bot_initiated_delete, _is_deletion_rate_limited, DELETE_SYNC_MAX, DELETE_SYNC_WINDOW
 from relay import async_relay_to_tg, _delete_tg_message
 
 logger = logging.getLogger("tg_dc_bridge")
@@ -66,6 +69,180 @@ def _allow_preview_request(contact_id):
         return True
 
 
+# --- Global limits for link previews (any Delta Chat user can trigger them) ---------------------
+#
+# The per-contact limit (5 a minute) does not bound what many contacts cost together. Work that
+# touches Telegram or the disk (a cache miss) shares a global budget; cache hits are free.
+PREVIEW_GLOBAL_PER_HOUR = 30
+PREVIEW_GLOBAL_PER_DAY = 300
+_preview_work_times = collections.deque()
+_preview_budget_lock = threading.Lock()
+
+
+# Bytes delivered by previews that strangers asked for. Every delivered file is also copied into the
+# core's blob directory (kept DELETE_DEVICE_AFTER, 7 days by default), which the cache-dir cap does
+# not cover: worst case on disk is about PREVIEW_DAILY_MB x 7 days plus one 50 MB package per
+# concurrent preview (the bytes are reserved when the file is about to be sent, so concurrent previews
+# cannot overshoot). The owner and sub-admins are exempt.
+def _env_mb(name: str, default: int) -> int:
+    try:
+        return max(1, int(os.environ.get(name, default)))
+    except (TypeError, ValueError):
+        return default
+
+
+PREVIEW_DAILY_BYTES = _env_mb("PREVIEW_DAILY_MB", 1024) * 1024 * 1024
+_preview_bytes = collections.deque()   # (monotonic time, bytes)
+_preview_privileged = contextvars.ContextVar("preview_privileged", default=False)
+
+
+class _PreviewBudgetExceeded(Exception):
+    """The daily byte budget would be exceeded by this file."""
+
+
+_preview_bytes_total = 0   # running sum of _preview_bytes
+
+
+def _expire_preview_bytes(now) -> int:
+    """Drop entries older than a day from the deque and the running total (call with the lock held)."""
+    global _preview_bytes_total
+    while _preview_bytes and now - _preview_bytes[0][0] >= 86400:
+        _preview_bytes_total -= _preview_bytes.popleft()[1]
+    if not _preview_bytes:
+        _preview_bytes_total = 0
+    return _preview_bytes_total
+
+
+def _preview_bytes_today() -> int:
+    with _preview_budget_lock:
+        return _expire_preview_bytes(time.monotonic())
+
+
+def _count_preview_bytes(path) -> None:
+    global _preview_bytes_total
+    try:
+        size = os.path.getsize(path)
+    except (OSError, TypeError):
+        return
+    with _preview_budget_lock:
+        _preview_bytes.append((time.monotonic(), size))
+        _preview_bytes_total += size
+
+
+def _reserve_preview_bytes(path) -> bool:
+    """Check and count the bytes of a file about to be delivered, in one step: concurrent previews
+    cannot overshoot the daily budget (the check at the start of a preview is only an early exit)."""
+    global _preview_bytes_total
+    try:
+        size = os.path.getsize(path)
+    except (OSError, TypeError):
+        return True
+    with _preview_budget_lock:
+        now = time.monotonic()
+        if _expire_preview_bytes(now) + size > PREVIEW_DAILY_BYTES:
+            return False
+        _preview_bytes.append((now, size))
+        _preview_bytes_total += size
+        return True
+
+
+def _allow_global_preview_work() -> bool:
+    now = time.monotonic()
+    with _preview_budget_lock:
+        while _preview_work_times and now - _preview_work_times[0] >= 86400:
+            _preview_work_times.popleft()
+        if len(_preview_work_times) >= PREVIEW_GLOBAL_PER_DAY:
+            return False
+        hour = sum(1 for t in reversed(_preview_work_times) if now - t < 3600)
+        if hour >= PREVIEW_GLOBAL_PER_HOUR:
+            return False
+        _preview_work_times.append(now)
+        return True
+
+
+# Username lookups (contacts.ResolveUsername) are what Telegram limits most strictly. A resolved
+# channel is remembered for an hour (an unresolvable one for 10 minutes) and the number of real
+# lookups per hour is capped; past the cap the preview uses the public web embed only.
+PREVIEW_RESOLVE_PER_DAY = 100
+PREVIEW_ENTITY_TTL = 3600
+PREVIEW_ENTITY_NEG_TTL = 600
+PREVIEW_ENTITY_CACHE_MAX = 500
+_preview_entities = collections.OrderedDict()   # username.lower() -> (entity or None, expires monotonic)
+_preview_resolve_times = collections.deque()
+
+
+async def _resolve_preview_entity(client, username: str):
+    """The userbot's entity for a public username, from cache or a lookup; None if unavailable.
+
+    get_input_entity answers from Telethon's session cache when it knows the name and only then
+    falls back to contacts.ResolveUsername. Every attempt counts against the daily cap, so the
+    cap bounds the worst case (it is below the daily preview budget, so it really binds)."""
+    key = username.lower()
+    now = time.monotonic()
+    hit = _preview_entities.get(key)
+    if hit and hit[1] > now:
+        return hit[0]
+    while _preview_resolve_times and now - _preview_resolve_times[0] >= 86400:
+        _preview_resolve_times.popleft()
+    if len(_preview_resolve_times) >= PREVIEW_RESOLVE_PER_DAY:
+        logger.info(f"Preview: username lookup budget used up ({PREVIEW_RESOLVE_PER_DAY}/day); not resolving @{username}")
+        return None
+    _preview_resolve_times.append(now)
+    try:
+        peer = await asyncio.wait_for(client.get_input_entity(username), timeout=15.0)
+        entity = await asyncio.wait_for(client.get_entity(peer), timeout=15.0)
+    except Exception as e:
+        logger.warning(f"Userbot entity lookup failed for @{username}: {e}")
+        entity = None
+    _preview_entities[key] = (entity, now + (PREVIEW_ENTITY_TTL if entity is not None else PREVIEW_ENTITY_NEG_TTL))
+    _preview_entities.move_to_end(key)
+    while len(_preview_entities) > PREVIEW_ENTITY_CACHE_MAX:
+        _preview_entities.popitem(last=False)
+    return entity
+
+
+# The preview cache directory is capped by size; the oldest files go first.
+PREVIEW_CACHE_MAX_BYTES = 200 * 1024 * 1024
+
+
+def _evict_preview_cache(cache_dir: str, max_bytes: int = PREVIEW_CACHE_MAX_BYTES, keep: Optional[str] = None) -> int:
+    """Delete the oldest files of cache_dir until it fits max_bytes. Returns bytes freed."""
+    try:
+        entries = []
+        total = 0
+        for e in os.scandir(cache_dir):
+            if e.is_file(follow_symlinks=False):
+                st = e.stat(follow_symlinks=False)
+                entries.append((st.st_mtime, st.st_size, e.path))
+                total += st.st_size
+    except OSError:
+        return 0
+    freed = 0
+    for _mtime, size, path in sorted(entries):
+        if total <= max_bytes:
+            break
+        if keep and os.path.abspath(path) == os.path.abspath(keep):
+            continue
+        try:
+            os.unlink(path)
+            total -= size
+            freed += size
+        except OSError:
+            pass
+    return freed
+
+
+def _discard_uncached_file(path: Optional[str], cache_allowed: bool) -> None:
+    """A preview file that was not registered in the cache would stay on disk forever; once it has
+    been handed to the core (which copies it) it is deleted."""
+    if cache_allowed or not path:
+        return
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
 def _limit_preview_work(func):
     @wraps(func)
     async def limited(*args, **kwargs):
@@ -78,6 +255,9 @@ def _limit_preview_work(func):
 
 async def _send_preview_reply(bot, accid, chat_id, msg_data):
     import bot as _bot_module
+    if getattr(msg_data, "file", None) and not _preview_privileged.get():
+        if not _reserve_preview_bytes(msg_data.file):
+            raise _PreviewBudgetExceeded()
     await _wait_for_global_dc_rate_limit()
     return await asyncio.to_thread(_bot_module._dc_send_msg_with_stats, bot, accid, chat_id, msg_data)
 
@@ -94,11 +274,13 @@ def _react(bot, accid, msg_id, reaction: str):
 
 @_limit_preview_work
 @_with_rich_post_inputs
-async def _async_handle_direct_tg_post(bot, accid: int, dc_chat_id: int, username: str, post_id: int, dc_msg_id: Optional[int] = None, owner_requested: bool = False):
+async def _async_handle_direct_tg_post(bot, accid: int, dc_chat_id: int, username: str, post_id: int, dc_msg_id: Optional[int] = None, owner_requested: bool = False, privileged: bool = False):
     """Fetch and deliver a direct Telegram post to a Delta Chat conversation."""
     import bot as _bot_module
     clean_username = str(username).lstrip('@').strip()
     cache_key = f"{clean_username.lower()}/{post_id}"
+    _preview_privileged.set(bool(privileged or owner_requested))
+    over_byte_budget = not _preview_privileged.get() and _preview_bytes_today() >= PREVIEW_DAILY_BYTES
     try:
         # 1. Periodic cleanup of expired cache entries
         try:
@@ -112,7 +294,16 @@ async def _async_handle_direct_tg_post(bot, accid: int, dc_chat_id: int, usernam
             post_type = cached.get("post_type")
             text = cached.get("text") or ""
             file_path = cached.get("file_path")
+            if post_type in ("webxdc", "photo", "text") and not _preview_privileged.get() and not allow_command_reply():
+                # a cached preview costs no fetch, but it is still a send: strangers share one reply budget
+                logger.info(f"Direct TG post @{clean_username}/{post_id}: cached reply dropped, global reply budget used up")
+                _react(bot, accid, dc_msg_id, "⛔")
+                return
             if post_type in ("webxdc", "photo") and file_path and os.path.exists(file_path):
+                if over_byte_budget:
+                    logger.info(f"Direct TG post @{clean_username}/{post_id}: daily preview byte budget used up; not sending the file")
+                    _react(bot, accid, dc_msg_id, "⛔")
+                    return
                 await _send_preview_reply(bot, accid, dc_chat_id, MsgData(text=text, file=file_path))
                 logger.info(f"Direct TG post @{clean_username}/{post_id}: served from cache ({post_type})")
                 _react(bot, accid, dc_msg_id, "☑️")
@@ -123,7 +314,11 @@ async def _async_handle_direct_tg_post(bot, accid: int, dc_chat_id: int, usernam
                 _react(bot, accid, dc_msg_id, "☑️")
                 return
 
-        # 3. Cache miss: Fetch post
+        # 3. Cache miss: this costs Telegram requests, CPU and disk, so it shares a global budget
+        if over_byte_budget or (not _preview_privileged.get() and not _allow_global_preview_work()):
+            logger.info(f"Direct TG post @{clean_username}/{post_id}: global preview budget used up; not fetching")
+            _react(bot, accid, dc_msg_id, "⛔")
+            return
         rich_post: Optional[TelegramRichPost] = None
         tg_msg = None
         cache_allowed = True  # never cache a bot dialog: the cache is shared with every sender
@@ -131,8 +326,10 @@ async def _async_handle_direct_tg_post(bot, accid: int, dc_chat_id: int, usernam
         if _bot_module.userbot_client and _bot_module.userbot_client.is_connected():
             try:
                 from telethon.tl.types import Channel, User
-                entity = await asyncio.wait_for(_bot_module.userbot_client.get_entity(clean_username), timeout=15.0)
-                if isinstance(entity, Channel) or (
+                entity = await _resolve_preview_entity(_bot_module.userbot_client, clean_username)
+                if entity is None:
+                    pass  # not resolvable, or the lookup budget is used up: the web embed below is used
+                elif isinstance(entity, Channel) or (
                         isinstance(entity, User) and entity.bot and owner_requested and database.get_channel_by_tg_id(entity.id) is not None):
                     cache_allowed = isinstance(entity, Channel)
                     msgs = await asyncio.wait_for(_bot_module.userbot_client.get_messages(entity, ids=post_id), timeout=15.0)
@@ -161,6 +358,7 @@ async def _async_handle_direct_tg_post(bot, accid: int, dc_chat_id: int, usernam
         db_dir = os.path.dirname(os.path.abspath(database.DB_PATH)) if database.DB_PATH != ":memory:" else "/tmp"
         cache_dir = os.path.join(db_dir, "cache", "posts")
         os.makedirs(cache_dir, exist_ok=True)
+        await asyncio.to_thread(_evict_preview_cache, cache_dir)
 
         rich_mode = database.get_rich_mode()
 
@@ -178,6 +376,7 @@ async def _async_handle_direct_tg_post(bot, accid: int, dc_chat_id: int, usernam
                     if cache_allowed:
                         database.add_cached_tg_post(cache_key, "webxdc", caption, xdc_path)
                     await _send_preview_reply(bot, accid, dc_chat_id, MsgData(text=caption, file=xdc_path))
+                    _discard_uncached_file(xdc_path, cache_allowed)
                     logger.info(f"Direct TG post @{clean_username}/{post_id}: packaged and delivered as WebXDC")
                     _react(bot, accid, dc_msg_id, "☑️")
                     return
@@ -200,6 +399,7 @@ async def _async_handle_direct_tg_post(bot, accid: int, dc_chat_id: int, usernam
                     if cache_allowed:
                         database.add_cached_tg_post(cache_key, "photo", caption, img_dest)
                     await _send_preview_reply(bot, accid, dc_chat_id, MsgData(text=caption, file=img_dest))
+                    _discard_uncached_file(img_dest, cache_allowed)
                     logger.info(f"Direct TG post @{clean_username}/{post_id}: delivered as photo")
                     _react(bot, accid, dc_msg_id, "☑️")
                     return
@@ -236,6 +436,7 @@ async def _async_handle_direct_tg_post(bot, accid: int, dc_chat_id: int, usernam
                             if cache_allowed:
                                 database.add_cached_tg_post(cache_key, "photo", caption, downloaded)
                             await _send_preview_reply(bot, accid, dc_chat_id, MsgData(text=caption, file=downloaded))
+                            _discard_uncached_file(downloaded, cache_allowed)
                             _react(bot, accid, dc_msg_id, "☑️")
                             return
                     except Exception as dl_err:
@@ -252,6 +453,9 @@ async def _async_handle_direct_tg_post(bot, accid: int, dc_chat_id: int, usernam
 
         logger.warning(f"Could not extract content for direct post link @{clean_username}/{post_id}")
         _react(bot, accid, dc_msg_id, "❌")
+    except _PreviewBudgetExceeded:
+        logger.info(f"Direct TG post @{clean_username}/{post_id}: daily preview byte budget would be exceeded; not sending the file")
+        _react(bot, accid, dc_msg_id, "⛔")
     except Exception as e:
         logger.error(f"Error handling direct Telegram post @{clean_username}/{post_id}: {e}", exc_info=True)
         _react(bot, accid, dc_msg_id, "❌")
@@ -314,8 +518,45 @@ def _find_direct_post_link(text):
     return None
 
 
+_GREETED_CONFIG_KEY = "greeted_contacts"
+_GREETED_MAX = 2000
+_greeted_ids = None   # ordered list of contact ids, loaded lazily from one config row
+_greeted_lock = threading.Lock()
+
+
+def _load_greeted():
+    global _greeted_ids
+    if _greeted_ids is None:
+        try:
+            _greeted_ids = [int(x) for x in json.loads(database.get_config(_GREETED_CONFIG_KEY) or "[]")]
+        except Exception:
+            _greeted_ids = []
+    return _greeted_ids
+
+
+def _already_greeted(contact_id) -> bool:
+    with _greeted_lock:
+        return contact_id in _load_greeted()
+
+
+def _mark_greeted(contact_id) -> None:
+    with _greeted_lock:
+        ids = _load_greeted()
+        ids.append(contact_id)
+        del ids[:-_GREETED_MAX]
+        try:
+            database.set_config(_GREETED_CONFIG_KEY, json.dumps(ids))
+        except Exception as e:
+            logger.warning(f"Could not store the greeted contacts: {e}")
+
+
 def handle_dc_message(bot, accid, event):
-    """Relay Delta Chat messages to Telegram."""
+    """Relay Delta Chat messages to Telegram (replies made on the way are tied to the sender)."""
+    with reply_context(bot, accid, getattr(getattr(event, "msg", None), "from_id", None)):
+        return _handle_dc_message(bot, accid, event)
+
+
+def _handle_dc_message(bot, accid, event):
     import bot as _bot_module
 
     msg = event.msg
@@ -325,14 +566,13 @@ def handle_dc_message(bot, accid, event):
     # Detect new users in private chats and send help
     try:
         chat_info = bot.rpc.get_basic_chat_info(accid, dc_chat_id)
-        if chat_info.get("type") == 1: # Private chat
-            # Check if we already greeted this contact
-            greeted_key = f"greeted_{from_id}"
-            if not database.get_config(greeted_key):
+        if _parse_chat_info_is_private(chat_info):
+            # Greet each contact once (the greeted ids are one bounded config row, not a row each)
+            if not _already_greeted(from_id) and not bot.has_command(event.command):
+                _mark_greeted(from_id)
                 sender_email = bot.rpc.get_contact(accid, from_id).address
                 help_text = get_dc_help_text(bot, accid, sender_email, from_id)
-                _bot_module._dc_send_msg_with_stats(bot, accid, dc_chat_id, MsgData(text=help_text))
-                database.set_config(greeted_key, "1")
+                _dc_reply_with_stats(bot, accid, dc_chat_id, MsgData(text=help_text))
     except Exception as e:
         logger.warning(f"Greeting check failed: {e}")
 
@@ -343,10 +583,15 @@ def handle_dc_message(bot, accid, event):
     text = msg.text or ""
     cmd = text.split()[0] if text else ""
 
+    # /channelN, /channelNqr and /channelsyncN are commands too: the same per-sender limit applies
+    if cmd.startswith("/channel") and any(c.isdigit() for c in cmd) and not security_allow_command((accid, from_id)) and cached_privilege(accid, from_id) is not True:
+        logger.info(f"Command {cmd[:20]} from contact {from_id} dropped: per-sender command limit")
+        return
+
     # Handle /channelssyncN and /channelsyncN commands
     if (cmd.startswith("/channelssync") or cmd.startswith("/channelsync")) and any(c.isdigit() for c in cmd):
         if not _bot_module._is_dc_admin(bot, accid, msg.from_id):
-            _bot_module._dc_send_msg_with_stats(bot, accid, dc_chat_id, MsgData(text="❌ Only administrators can sync channels."))
+            _dc_reply_with_stats(bot, accid, dc_chat_id, MsgData(text="❌ Only administrators can sync channels."))
             return
         
         import re
@@ -396,16 +641,16 @@ def handle_dc_message(bot, accid, event):
 
                     if not is_admin:
                         # Deny access to private channels for regular users
-                        _bot_module._dc_send_msg_with_stats(bot, accid, dc_chat_id, MsgData(text=f"❌ Channel #{channel_id} not found."))
+                        _dc_reply_with_stats(bot, accid, dc_chat_id, MsgData(text=f"❌ Channel #{channel_id} not found."))
                         return
 
                 if not is_public and not _bot_module._is_private_chat(bot, accid, dc_chat_id):
-                    _bot_module._dc_send_msg_with_stats(bot, accid, dc_chat_id, MsgData(text="❌ Ask for this invite in a private chat with the bot."))
+                    _dc_reply_with_stats(bot, accid, dc_chat_id, MsgData(text="❌ Ask for this invite in a private chat with the bot."))
                     return
 
                 invite_link = ch.get('invite_link', '')
                 if not invite_link:
-                    _bot_module._dc_send_msg_with_stats(bot, accid, dc_chat_id, MsgData(text="❌ No invite link available for this channel."))
+                    _dc_reply_with_stats(bot, accid, dc_chat_id, MsgData(text="❌ No invite link available for this channel."))
                     return
                 
                 if is_qr:
@@ -434,15 +679,11 @@ def handle_dc_message(bot, accid, event):
                     tg_username = ch.get('tg_channel_username')
                     link_part = f" (t.me/{tg_username})" if tg_username else ""
                     
-                    _bot_module._dc_send_msg_with_stats(bot, accid, dc_chat_id, MsgData(
+                    # The reply is queued and sent later: it deletes tmp_path itself afterwards
+                    _dc_reply_with_stats(bot, accid, dc_chat_id, MsgData(
                         text=f"📷 QR Code for **{title}**{link_part}", 
                         file=tmp_path
-                    ))
-                    
-                    try:
-                        os.unlink(tmp_path)
-                    except Exception:
-                        pass
+                    ), cleanup=tmp_path)
                 else:
                     title = ch.get('title')
                     if not title:
@@ -454,10 +695,10 @@ def handle_dc_message(bot, accid, event):
                     
                     tg_username = ch.get('tg_channel_username')
                     link_part = f" (t.me/{tg_username})" if tg_username else ""
-                    _bot_module._dc_send_msg_with_stats(bot, accid, dc_chat_id, MsgData(text=f"🔗 Join channel **{title}**{link_part}:\n\n{invite_link}"))
+                    _dc_reply_with_stats(bot, accid, dc_chat_id, MsgData(text=f"🔗 Join channel **{title}**{link_part}:\n\n{invite_link}"))
                 return
             else:
-                _bot_module._dc_send_msg_with_stats(bot, accid, dc_chat_id, MsgData(text=f"❌ Channel #{channel_id} not found."))
+                _dc_reply_with_stats(bot, accid, dc_chat_id, MsgData(text=f"❌ Channel #{channel_id} not found."))
                 return
         except Exception as e:
             logger.error(f"Error handling /channelN(qr): {e}")
@@ -493,29 +734,31 @@ def handle_dc_message(bot, accid, event):
                     target_post_id = int(post_id_str)
                     logger.info(f"Detected direct Telegram post link for @{post_username}/{target_post_id} in DC chat {dc_chat_id}")
                     is_owner_sender = _bot_module._is_dc_admin(bot, accid, msg.from_id)
+                    # owner and sub-admins are not held to the global preview budgets
+                    is_privileged_preview = bool(is_owner_sender or _bot_module._dc_subadmin_fp(bot, accid, msg.from_id))
                     # React immediately, synchronously: the async task below may sit queued
                     # behind other work on the shared userbot event loop for a while before
                     # it gets to run its own "⏳" reaction.
                     _react(bot, accid, msg.id, "⏳")
                     if _bot_module.main_loop and _bot_module.main_loop.is_running():
                         asyncio.run_coroutine_threadsafe(
-                            _bot_module._async_handle_direct_tg_post(bot, accid, dc_chat_id, post_username, target_post_id, msg.id, owner_requested=is_owner_sender),
+                            _bot_module._async_handle_direct_tg_post(bot, accid, dc_chat_id, post_username, target_post_id, msg.id, owner_requested=is_owner_sender, privileged=is_privileged_preview),
                             _bot_module.main_loop
                         )
                     else:
                         try:
                             loop = asyncio.get_event_loop()
                             if loop.is_running():
-                                asyncio.create_task(_bot_module._async_handle_direct_tg_post(bot, accid, dc_chat_id, post_username, target_post_id, msg.id, owner_requested=is_owner_sender))
+                                asyncio.create_task(_bot_module._async_handle_direct_tg_post(bot, accid, dc_chat_id, post_username, target_post_id, msg.id, owner_requested=is_owner_sender, privileged=is_privileged_preview))
                             else:
-                                loop.run_until_complete(_bot_module._async_handle_direct_tg_post(bot, accid, dc_chat_id, post_username, target_post_id, msg.id, owner_requested=is_owner_sender))
+                                loop.run_until_complete(_bot_module._async_handle_direct_tg_post(bot, accid, dc_chat_id, post_username, target_post_id, msg.id, owner_requested=is_owner_sender, privileged=is_privileged_preview))
                         except RuntimeError:
-                            asyncio.run(_bot_module._async_handle_direct_tg_post(bot, accid, dc_chat_id, post_username, target_post_id, msg.id, owner_requested=is_owner_sender))
+                            asyncio.run(_bot_module._async_handle_direct_tg_post(bot, accid, dc_chat_id, post_username, target_post_id, msg.id, owner_requested=is_owner_sender, privileged=is_privileged_preview))
 
     # Only relay group messages
     try:
         chat_info = bot.rpc.get_basic_chat_info(accid, dc_chat_id)
-        if chat_info.get("type") == 1:
+        if _parse_chat_info_is_private(chat_info):
             return
     except Exception:
         return
@@ -630,9 +873,24 @@ def relay_dc_message_to_tg(bot, accid, msg, tg_chats, note: str = None):
 PENDING_DOWNLOAD_TIMEOUT = 120
 ATTACHMENT_FAILED_NOTE = "📎 [attachment could not be downloaded]"
 _seen_pre_messages = collections.OrderedDict()  # pre-message ids already handled (MsgsChanged repeats)
+_not_pre_messages = collections.OrderedDict()   # ids checked and found to be ordinary messages (negative cache)
+_own_messages = collections.OrderedDict()       # ids of our own outgoing messages: their state changes are ignored
+_NOT_PRE_CACHE_MAX = 2000
 
 
-def handle_pre_message(bot, accid, msg_id: int) -> bool:
+def _remember_own(msg_id: int) -> None:
+    _own_messages[msg_id] = True
+    while len(_own_messages) > _NOT_PRE_CACHE_MAX:
+        _own_messages.popitem(last=False)
+
+
+def _remember_not_pre(msg_id: int) -> None:
+    _not_pre_messages[msg_id] = True
+    while len(_not_pre_messages) > _NOT_PRE_CACHE_MAX:
+        _not_pre_messages.popitem(last=False)
+
+
+def handle_pre_message(bot, accid, msg_id: int, msg=None) -> bool:
     """A pre-message: the text and file metadata of a message with a large attachment, whose
     post-message (the file) is over download_limit. The core does not report it to bots as a new
     message (no IncomingMsg until the file is there), only with MsgsChanged - so it is caught here.
@@ -641,10 +899,11 @@ def handle_pre_message(bot, accid, msg_id: int) -> bool:
     Returns True if msg_id was such a message."""
     if msg_id in _seen_pre_messages:
         return False
-    try:
-        msg = bot.rpc.get_message(accid, msg_id)
-    except Exception:
-        return False
+    if msg is None:
+        try:
+            msg = bot.rpc.get_message(accid, msg_id)
+        except Exception:
+            return False
     if getattr(msg, "download_state", None) != "Available" or (msg.from_id or 0) <= 9:
         return False
     _seen_pre_messages[msg_id] = True
@@ -655,6 +914,8 @@ def handle_pre_message(bot, accid, msg_id: int) -> bool:
     if database.get_tg_chats(msg.chat_id):
         if filtered_sender_fp(bot, accid, msg.from_id):
             return  # a filtered sender (/filterbot): do not even fetch the attachment
+        if _rate_limit_exceeded(msg.chat_id):
+            return True  # handle_dc_message would drop it for the chat's rate limit: do not fetch the attachment
         request_attachment_download(bot, accid, msg_id, msg.chat_id)
     else:
         handle_dc_message(bot, accid, _PreMessageEvent(msg))
@@ -681,10 +942,54 @@ def request_attachment_download(bot, accid, msg_id: int, dc_chat_id: int):
     _schedule_pending_timeout(bot, accid, msg_id, PENDING_DOWNLOAD_TIMEOUT)
 
 
+class _TimeoutScheduler:
+    """One daemon thread runs all pending-download timeouts, in due order. (A threading.Timer per
+    waiting message meant one thread per message for up to two minutes.)"""
+
+    def __init__(self):
+        self._heap = []
+        self._cond = threading.Condition()
+        self._seq = 0
+        self._thread = None
+
+    def schedule(self, delay: float, func, *args, **kwargs):
+        with self._cond:
+            self._seq += 1
+            heapq.heappush(self._heap, (time.monotonic() + delay, self._seq, func, args, kwargs))
+            if self._thread is None or not self._thread.is_alive():
+                self._thread = threading.Thread(target=self._run, daemon=True, name="pending-download-timeouts")
+                self._thread.start()
+            self._cond.notify()
+
+    def pending(self) -> int:
+        with self._cond:
+            return len(self._heap)
+
+    def _run(self):
+        while True:
+            with self._cond:
+                while not self._heap:
+                    if not self._cond.wait(timeout=300):
+                        if not self._heap:
+                            self._thread = None
+                            return   # idle: the thread ends, the next schedule() starts a new one
+                due, _seq, func, args, kwargs = self._heap[0]
+                wait = due - time.monotonic()
+                if wait > 0:
+                    self._cond.wait(timeout=wait)
+                    continue
+                heapq.heappop(self._heap)
+            try:
+                func(*args, **kwargs)
+            except Exception as e:
+                logger.warning(f"Pending-download timeout handler failed: {e}")
+
+
+_timeouts = _TimeoutScheduler()
+
+
 def _schedule_pending_timeout(bot, accid, msg_id: int, delay: float):
-    t = threading.Timer(delay, resolve_pending_download, args=(bot, accid, msg_id), kwargs={"timed_out": True})
-    t.daemon = True
-    t.start()
+    _timeouts.schedule(delay, resolve_pending_download, bot, accid, msg_id, timed_out=True)
 
 
 def resolve_pending_download(bot, accid, msg_id: int, timed_out: bool = False) -> bool:
@@ -742,19 +1047,37 @@ def handle_dc_message_changed(bot, accid, event):
     if database.is_pending_download(msg_id):
         resolve_pending_download(bot, accid, msg_id)
         return
-    if handle_pre_message(bot, accid, msg_id):
+
+    # One message load per event at most, none for ids already known to be ordinary messages.
+    # The bridge's own outgoing messages report every state change (queued, sent, delivered,
+    # read) with MsgsChanged; once one is recognised as ours, its later events cost nothing.
+    if msg_id in _own_messages:
         return
+    msg = None
+    if msg_id not in _not_pre_messages:
+        try:
+            msg = bot.rpc.get_message(accid, msg_id)
+        except Exception:
+            msg = None
+        if msg is not None:
+            if handle_pre_message(bot, accid, msg_id, msg=msg):
+                return
+            _remember_not_pre(msg_id)
+    if msg is not None and (getattr(msg, "from_id", 0) or 0) <= 9:
+        _remember_own(msg_id)
+        return  # our own message (or a special sender): never relayed back as an edit
 
     # Look up all TG mappings for this message
     mappings = database.get_tg_mappings_with_hash_by_dc_msg_id(msg_id)
     if not mappings:
         return
 
-    try:
-        msg = bot.rpc.get_message(accid, msg_id)
-    except Exception as e:
-        logger.error(f"Failed to load DC message {msg_id} during edit check: {e}")
-        return
+    if msg is None:
+        try:
+            msg = bot.rpc.get_message(accid, msg_id)
+        except Exception as e:
+            logger.error(f"Failed to load DC message {msg_id} during edit check: {e}")
+            return
 
     # Only process if it has actually been edited
     is_edited = msg.get('is_edited') if isinstance(msg, dict) else getattr(msg, 'is_edited', False)
@@ -927,7 +1250,7 @@ def handle_dc_msg_deleted(bot, accid, event):
                 )
                 # Notify admin
                 admin_tg_id = database.get_config("admin_tg_id")
-                if admin_tg_id and _bot_module.tg_app and _bot_module.main_loop:
+                if admin_tg_id and _bot_module.tg_app and _bot_module.main_loop and owner_notice_allowed("bulk_delete", tg_chat_id, per_key_seconds=900):
                     asyncio.run_coroutine_threadsafe(
                         _bot_module.tg_app.bot.send_message(
                             chat_id=int(admin_tg_id),

@@ -10,6 +10,9 @@ env/
 
 # Database
 bridge.db
+*.db
+*.db-wal
+*.db-shm
 
 # Config
 .env
@@ -17,3 +20,4 @@ bridge.db
 
 # Local overrides (healthchecks, etc.)
 .env.local
+.update_health_state
