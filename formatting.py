@@ -257,6 +257,14 @@ class TelegramRichVideo:
     is_too_big: bool = False
 
 
+class LocalFile(str):
+    """A path to a file the bot itself downloaded (Bot API or userbot) into its temp directory.
+
+    Only the bot's own download code creates this type. Strings scraped from Telegram or web
+    content are plain str and are never treated as local paths (audit finding M1)."""
+    __slots__ = ()
+
+
 @dataclass
 class TelegramRichPost:
     """Structured representation of a Telegram post, channel article, or media album."""

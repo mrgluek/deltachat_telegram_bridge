@@ -34,6 +34,7 @@ import imaging
 from security import retry_async
 from rpc_proxy import _get_download_semaphore
 from formatting import (
+    LocalFile,
     TelegramRichPost,
     TelegramRichVideo,
     TG_POST_WEBXDC_HTML_TEMPLATE,
@@ -109,6 +110,28 @@ def _is_rich_intermediate_file(path) -> bool:
         return os.path.commonpath([real, root]) == root and os.path.isfile(real)
     except (OSError, ValueError):
         return False
+
+
+def _is_bot_local_file(path) -> bool:
+    """True for a file the bot downloaded itself and marked as such (formatting.LocalFile).
+
+    Origin is the type, not the string: only the bot's own download code (Bot API or userbot
+    album items, avatars) wraps a path in LocalFile, so a string scraped from t.me or web content
+    can never qualify. The file must also still resolve (symlinks followed) to a regular file
+    inside the bot's temp directory (TMPDIR, data/tmp in production)."""
+    if not isinstance(path, LocalFile) or not path or "\x00" in path:
+        return False
+    try:
+        root = os.path.realpath(tempfile.gettempdir())
+        real = os.path.realpath(str(path))
+        return os.path.commonpath([real, root]) == root and os.path.isfile(real)
+    except (OSError, ValueError):
+        return False
+
+
+def _is_trusted_local_file(path) -> bool:
+    """A local file the bridge itself downloaded: a rich-post intermediate or a typed LocalFile."""
+    return _is_rich_intermediate_file(path) or _is_bot_local_file(path)
 
 
 async def _url_is_safe(url: str) -> bool:
@@ -398,7 +421,7 @@ async def _download_image_to_file(url: str, output_path: str, max_dim: int = 128
         return False
 
     # 1. Handle local file paths directly
-    if _is_rich_intermediate_file(url):
+    if _is_trusted_local_file(url):
         try:
             await asyncio.to_thread(imaging.convert_image_sync, url, output_path, max_dim, fmt, quality)
             return True
@@ -457,7 +480,7 @@ async def _download_video_with_limit(url: str, output_path: str, max_bytes: int)
     import bot as _bot_module
     if not url or max_bytes <= 0:
         return False
-    if _is_rich_intermediate_file(url):
+    if _is_trusted_local_file(url):
         try:
             sz = os.path.getsize(url)
             if sz <= max_bytes:
@@ -528,7 +551,7 @@ async def _download_image_url(url: str) -> Optional[str]:
     import bot as _bot_module
     if not url:
         return None
-    if _is_rich_intermediate_file(url):
+    if _is_trusted_local_file(url):
         return url
     if url.startswith('//'):
         url = 'https:' + url
@@ -632,7 +655,7 @@ async def _package_tg_post_webxdc(post: TelegramRichPost, output_xdc_path: str, 
 
         # 1b. Fallback to author avatar from Telegram (local file downloaded by telethon, or remote URL from web embed)
         if not icon_bytes and post.author_avatar_url:
-            if _is_rich_intermediate_file(post.author_avatar_url):
+            if _is_trusted_local_file(post.author_avatar_url):
                 icon_bytes, icon_name = await asyncio.to_thread(_make_square_icon, post.author_avatar_url, max_dim=128, fmt="PNG")
             else:
                 avatar_tmp = os.path.join(tmp_dir, "avatar_raw")
