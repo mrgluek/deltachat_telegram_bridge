@@ -279,6 +279,26 @@ class TestDroppedPostsAreRecovered(TempDb):
         run_one_reconcile_pass(client)                    # the gap was longer than one fetch (100): the next pass finishes it
         self.assertNotIn(tg_id, userbot._dropped_from)  # the gap is closed
 
+    def test_a_post_dropped_while_the_recovery_fetch_runs_keeps_the_gap_open(self):
+        tg_id = -1001000000000
+        reset(userbot, "_dropped_from", "_drop_generation", "_channel_queues", "_channel_workers", "_channel_pending", "_channel_queued_max", "_reconcile_backoff")
+        self.addCleanup(reset, userbot, "_dropped_from", "_drop_generation")
+        caching._last_msg_id_cache.clear()
+        database.add_channel_by_id(tg_id, 5000, "https://i.delta.chat/#x", username="chan0")
+        caching._update_cached_last_msg_id(tg_id, 520)
+        userbot._dropped_from[userbot._chan_key(tg_id)] = 500        # a gap from an earlier overflow (shorter than one fetch)
+        client = FakeTelegram({tg_id: "chan0"}, {tg_id: 520})
+        real = client.get_messages
+
+        async def get_messages(entity, limit=None, min_id=0, reverse=False, **kw):
+            if reverse:   # during the recovery fetch the queue overflows again with a higher id
+                userbot._note_dropped_post(tg_id, SimpleNamespace(message=SimpleNamespace(id=700)))
+            return await real(entity, limit=limit, min_id=min_id, reverse=reverse, **kw)
+
+        client.get_messages = get_messages
+        run_one_reconcile_pass(client)
+        self.assertIn(userbot._chan_key(tg_id), userbot._dropped_from)   # the new drop is not forgotten
+
     def test_without_drops_reconcile_floor_is_unchanged(self):
         reset(userbot, "_dropped_from")
         self.assertIsNone(userbot._recovery_floor(-1001000000001))
@@ -413,12 +433,16 @@ class TestCommandLimits(unittest.TestCase):
         self.assertIs(help_cmd.__name__, "help_cmd")   # the decorated function is returned unchanged
         gated = registered[0][1]
         ev = SimpleNamespace(msg=SimpleNamespace(from_id=77), command="/help")
-        with patch.object(dc_commands, "is_privileged_sender", return_value=False):
+        looked_up = []
+        dc_helpers._privilege_cache.clear()
+        with patch.object(dc_commands, "is_privileged_sender", side_effect=lambda *a: looked_up.append(a) or False):
             for _ in range(100):
                 gated(None, 1, ev)
         self.assertEqual(len(calls), security.COMMAND_RATE_MAX)   # 100 commands from one stranger: 6 answered
+        # a command dropped by the limit costs no lookup (no RPC); only the one allowed command near the limit primes it
+        self.assertLessEqual(len(looked_up), 2)   # only the allowed commands next to the limit look it up (real code caches it)
         before = len(calls)
-        with patch.object(dc_commands, "is_privileged_sender", return_value=True):
+        with patch.object(dc_commands, "cached_privilege", return_value=True):
             for _ in range(50):                                    # the owner or a sub-admin is never limited
                 gated(None, 1, ev)
         self.assertEqual(len(calls), before + 50)
@@ -441,6 +465,10 @@ def reset_limiter():
         security._reply_tokens_ts = time.monotonic()
     if hasattr(dc_helpers, "_reply_pending"):
         dc_helpers._reply_pending = 0
+    if hasattr(dc_helpers, "_privilege_cache"):
+        dc_helpers._privilege_cache.clear()
+    if hasattr(dc_helpers, "_chat_reply_queues"):
+        dc_helpers._chat_reply_queues.clear()
 
 
 class TestDispatcherSurvivesCancelledWaiter(unittest.TestCase):
@@ -542,7 +570,7 @@ class TestReplyDoesNotBlockTheDcThread(unittest.TestCase):
         gated = self.gated_donate()
         scheduled = []
 
-        async def record(bot_, accid, chat_id, data, privileged):
+        async def record(bot_, accid, chat_id, data, privileged, cleanup=None):
             scheduled.append((chat_id, privileged))
             dc_helpers._reply_pending -= 1
 
@@ -560,6 +588,57 @@ class TestReplyDoesNotBlockTheDcThread(unittest.TestCase):
         print(f"\n[S2] 60 strangers: {strangers} replies scheduled; owner 30 commands: {owner} scheduled")
         self.assertLessEqual(strangers, security.COMMAND_REPLY_PER_MINUTE)
         self.assertEqual(owner, 30)
+
+    def test_a_dropped_command_costs_no_rpc(self):
+        gated = self.gated_donate()
+        rpc = MagicMock()
+        b = MagicMock(rpc=rpc)
+        dc_helpers._privilege_cache.clear()
+        with patch.object(bot, "main_loop", self.loop), patch.object(dc_helpers, "_enqueue_reply", AsyncMock()):
+            for _ in range(security.COMMAND_RATE_MAX):
+                gated(b, 1, self.event(900))
+            rpc.reset_mock()
+            for _ in range(200):
+                gated(b, 1, self.event(900))
+        self.assertEqual(len(rpc.method_calls), 0)   # v2.40.0 first cut: 3-4 RPCs on the DC thread for each of the 200
+
+    def test_the_owner_is_never_dropped_for_the_reply_budget_the_timeout_or_the_pending_cap(self):
+        async def never(priority=0):
+            await asyncio.sleep(60)
+
+        b = MagicMock(rpc=MagicMock())
+        with patch.object(bot, "main_loop", self.loop), patch.object(dc_helpers, "_wait_for_global_dc_rate_limit", never), \
+                patch.object(dc_helpers, "DC_REPLY_SLOT_TIMEOUT", 0.1), patch.object(dc_helpers, "DC_REPLY_MAX_PENDING", 1), \
+                patch.object(dc_helpers, "is_privileged_sender", return_value=True), patch.object(bot, "_dc_send_msg_with_stats") as send:
+            with dc_helpers.reply_context(b, 1, 7):
+                for _ in range(5):
+                    dc_helpers._dc_reply_with_stats(b, 1, 9, "m")
+            time.sleep(0.5)                  # far past the stranger timeout
+            self.assertEqual(dc_helpers._reply_pending, 5)   # all five still waiting for their slot, none dropped
+        security._reply_tokens = 0.0          # the global command-reply budget is empty
+        with patch.object(bot, "main_loop", self.loop), patch.object(dc_helpers, "is_privileged_sender", return_value=False):
+            with dc_helpers.reply_context(b, 1, 8):
+                dc_helpers._dc_reply_with_stats(b, 1, 9, "m")      # a stranger with an empty budget: dropped
+        self.assertEqual(dc_helpers._reply_pending, 5)
+        send.assert_not_called()
+
+    def test_replies_to_one_chat_keep_their_order(self):
+        order = []
+
+        def slow_send(bot_, accid, chat_id, data):
+            time.sleep(0.05 - 0.004 * data)       # the first reply is the slowest to send
+            order.append(data)
+            return 1
+
+        b = MagicMock(rpc=MagicMock())
+        with patch.object(bot, "main_loop", self.loop), patch.object(bot, "_dc_send_msg_with_stats", slow_send), \
+                patch.object(dc_helpers, "allow_command_reply", lambda: True), patch.object(security, "GLOBAL_DC_RATE_LIMIT", 6000):
+            security._dc_send_tokens = 50.0
+            with patch.object(security, "DC_SEND_BURST", 50):
+                for i in range(10):
+                    dc_helpers._dc_reply_with_stats(b, 1, 9, i)
+                time.sleep(1.0)
+        self.assertEqual(order, list(range(10)))
 
     def test_pending_replies_are_bounded(self):
         async def never(priority=0):
@@ -586,6 +665,99 @@ class TestReplyDoesNotBlockTheDcThread(unittest.TestCase):
             time.sleep(0.6)
         send.assert_not_called()
         self.assertEqual(dc_helpers._reply_pending, 0)
+
+
+class TestQueuedReplyKeepsItsFile(TempDb):
+    """B-1: a reply that carries a temporary file is sent later; the file must exist then and be
+    removed afterwards, whatever happens to the reply."""
+
+    def setUp(self):
+        super().setUp()
+        reset_limiter()
+        self.loop = asyncio.new_event_loop()
+        self.t = threading.Thread(target=self.loop.run_forever, daemon=True)
+        self.t.start()
+        fd, self.path = tempfile.mkstemp(suffix=".png", dir=self.temp.name)
+        os.write(fd, b"png")
+        os.close(fd)
+
+    def tearDown(self):
+        self.loop.call_soon_threadsafe(self.loop.stop)
+        self.t.join(2)
+        reset_limiter()
+        super().tearDown()
+
+    def wait_gone(self, timeout=3.0):
+        end = time.time() + timeout
+        while os.path.exists(self.path) and time.time() < end:
+            time.sleep(0.02)
+        return not os.path.exists(self.path)
+
+    def test_the_file_exists_when_the_reply_is_sent_and_is_gone_afterwards(self):
+        seen = []
+        b = MagicMock(rpc=MagicMock())
+        with patch.object(bot, "main_loop", self.loop), patch.object(bot, "_dc_send_msg_with_stats",
+                                                                       lambda b_, a, c, d: seen.append(os.path.exists(d.file)) or 1):
+            dc_helpers._dc_reply_with_stats(b, 1, 9, SimpleNamespace(file=self.path), cleanup=self.path)
+            self.assertTrue(self.wait_gone())
+        self.assertEqual(seen, [True])
+
+    def test_the_file_is_removed_when_the_reply_is_dropped_times_out_or_fails(self):
+        b = MagicMock(rpc=MagicMock())
+        for case in ("budget", "timeout", "send_error", "pending_cap"):
+            with self.subTest(case=case):
+                with open(self.path, "wb") as f:
+                    f.write(b"png")
+
+                async def never(priority=0):
+                    await asyncio.sleep(60)
+
+                patches = [patch.object(bot, "main_loop", self.loop)]
+                if case == "budget":
+                    patches.append(patch.object(dc_helpers, "allow_command_reply", lambda: False))
+                if case == "timeout":
+                    patches += [patch.object(dc_helpers, "_wait_for_global_dc_rate_limit", never), patch.object(dc_helpers, "DC_REPLY_SLOT_TIMEOUT", 0.1)]
+                if case == "send_error":
+                    patches.append(patch.object(bot, "_dc_send_msg_with_stats", side_effect=RuntimeError("boom")))
+                if case == "pending_cap":
+                    patches.append(patch.object(dc_helpers, "DC_REPLY_MAX_PENDING", 0))
+                for p in patches:
+                    p.start()
+                try:
+                    dc_helpers._dc_reply_with_stats(b, 1, 9, SimpleNamespace(file=self.path), cleanup=self.path)
+                    self.assertTrue(self.wait_gone(), f"{case}: the temporary file was left behind")
+                finally:
+                    for p in patches:
+                        p.stop()
+                    security._reply_tokens = float(security.COMMAND_REPLY_PER_MINUTE)
+
+    def test_channel_qr_command_delivers_the_qr_file_through_the_real_handler(self):
+        database.add_channel_by_id(-1001000000000, 5000, "https://i.delta.chat/#invite", username="chan0")
+        sent = []
+
+        def fake_send(b_, accid, chat_id, data):
+            sent.append((os.path.exists(data.file) if getattr(data, "file", None) else None, data.file))
+            return 1
+
+        rpc = MagicMock()
+        rpc.get_basic_chat_info.return_value = {"chat_type": "Group", "name": "g"}
+        b = MagicMock(rpc=rpc)
+        b.has_command.return_value = False
+        msg = SimpleNamespace(id=1, chat_id=9, from_id=33, text="/channel1qr", file=None, viewtype="Text", quote=None,
+                              override_sender_name=None, is_info=False, is_bot=False)
+        with patch.object(bot, "main_loop", self.loop), patch.object(bot, "tg_app", None), patch.object(bot, "_dc_send_msg_with_stats", fake_send), \
+                patch.object(bot, "_is_dc_admin", return_value=False), patch.object(bot, "_dc_subadmin_fp", return_value=None):
+            dc_events.handle_dc_message(b, 1, SimpleNamespace(msg=msg, command="", payload=""))
+            end = time.time() + 3
+            while not sent and time.time() < end:
+                time.sleep(0.02)
+        self.assertTrue(sent, "no reply was sent")
+        existed, path = sent[0]
+        self.assertTrue(existed, "the QR file did not exist when the reply was sent")
+        end = time.time() + 3
+        while os.path.exists(path) and time.time() < end:
+            time.sleep(0.02)
+        self.assertFalse(os.path.exists(path))
 
 
 class TestChannelsCommandScale(TempDb):
@@ -766,6 +938,70 @@ class TestPreviewLimits(TempDb):
         print(f"\n[S4] 10 previews of 10 MB package against a 35 MB daily budget: {strangers} delivered to strangers, owner {owner} of 5")
         self.assertLessEqual(strangers, 4)     # 35 MB budget: the check is made before each fetch, so at most one over
         self.assertEqual(owner, 5)
+
+    def test_lookup_cap_holds_over_a_day_not_only_within_an_hour(self):
+        clock = [1000.0]
+        fake_time = SimpleNamespace(monotonic=lambda: clock[0], time=time.time, sleep=time.sleep)
+        client = MagicMock()
+        client.is_connected.return_value = True
+        from telethon.tl.types import Channel
+        client.get_input_entity = AsyncMock(return_value="peer")
+        client.get_entity = AsyncMock(return_value=MagicMock(spec=Channel))
+        client.get_messages = AsyncMock(return_value=None)
+
+        async def go():
+            with patch.object(bot, "userbot_client", client), patch.object(bot, "_extract_public_tg_post_rich", AsyncMock(return_value=None)), \
+                    patch.object(dc_events, "_react"), patch.object(dc_events, "time", fake_time), \
+                    patch.object(dc_events, "PREVIEW_GLOBAL_PER_HOUR", 10 ** 6, create=True), patch.object(dc_events, "PREVIEW_GLOBAL_PER_DAY", 10 ** 6, create=True):
+                for i in range(400):                    # one new channel every 3 minutes: 20 hours, never more than 20 an hour
+                    clock[0] += 180
+                    await dc_events._async_handle_direct_tg_post(MagicMock(), 1, 2, f"channel{i}", 1000 + i)
+        asyncio.run(go())
+        self.assertLessEqual(client.get_entity.await_count, 100)   # 60 an hour would allow all 400
+
+    def test_cached_previews_for_strangers_draw_from_the_reply_budget(self):
+        database.add_cached_tg_post("durov/5", "text", "cached text")
+        security._reply_tokens = 0.0
+        sent = []
+
+        async def fake_send(bot_, accid, chat_id, data):
+            sent.append(data)
+
+        async def go(privileged):
+            with patch.object(dc_events, "_send_preview_reply", fake_send), patch.object(dc_events, "_react") as react:
+                await dc_events._async_handle_direct_tg_post(MagicMock(), 1, 2, "durov", 5, privileged=privileged)
+                return react
+
+        self.addCleanup(setattr, security, "_reply_tokens", float(security.COMMAND_REPLY_PER_MINUTE))
+        react = asyncio.run(go(False))
+        self.assertEqual(sent, [])                                        # a stranger with the budget used up
+        self.assertIn("⛔", [c.args[3] for c in react.call_args_list])
+        asyncio.run(go(True))
+        self.assertEqual(len(sent), 1)                                    # the owner and sub-admins are not held to it
+
+    def test_concurrent_previews_cannot_overshoot_the_daily_byte_budget(self):
+        files = []
+        for i in range(3):
+            fd, path = tempfile.mkstemp(dir=self.temp.name)
+            os.write(fd, b"x" * (10 * 1024 * 1024))
+            os.close(fd)
+            files.append(path)
+        sent = []
+
+        async def go():
+            async def one(path):
+                try:
+                    await dc_events._send_preview_reply(MagicMock(), 1, 2, SimpleNamespace(file=path))
+                    sent.append(path)
+                except dc_events._PreviewBudgetExceeded:
+                    pass
+            with patch.object(dc_events, "PREVIEW_DAILY_BYTES", 25 * 1024 * 1024), \
+                    patch.object(dc_events, "_wait_for_global_dc_rate_limit", AsyncMock()), patch.object(bot, "_dc_send_msg_with_stats", return_value=1):
+                dc_events._preview_privileged.set(False)
+                await asyncio.gather(*(one(p) for p in files))
+        asyncio.run(go())
+        self.assertEqual(len(sent), 2)                                          # 3 x 10 MB against 25 MB: the third is refused
+        self.assertEqual(dc_events._preview_bytes_today(), 20 * 1024 * 1024)    # the running total matches the deque
 
     def test_cache_directory_is_capped_oldest_first(self):
         with tempfile.TemporaryDirectory() as d:

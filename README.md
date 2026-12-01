@@ -156,7 +156,7 @@ The bot supports customizing message retention and attachment size limits via en
 | `DELETE_DEVICE_AFTER` | Local message retention duration (in seconds). Delta Chat core automatically deletes messages older than this. | `604800` (7 days) |
 | `MAX_ATTACHMENT_SIZE_MB` | Maximum size of attachments to download and relay (in megabytes). Files larger than this will be skipped. | `50` |
 | `TG_CONCURRENT_UPDATES` | How many Telegram updates are handled at the same time (1-256). Messages of one chat are still handled in order; a slow download in one chat no longer holds up the other chats and the commands. | `16` |
-| `PREVIEW_DAILY_MB` | Megabytes of files that link previews requested by strangers may deliver per day. The owner and sub-admins are exempt. Worst case on disk: this value times `DELETE_DEVICE_AFTER` in days (default 1 GB x 7 = about 7 GB) plus the 200 MB preview cache. | `1024` |
+| `PREVIEW_DAILY_MB` | Megabytes of files that link previews requested by strangers may deliver per day. The owner and sub-admins are exempt. Worst case on disk: this value times `DELETE_DEVICE_AFTER` in days (default 1 GB x 7 = about 7 GB) plus the 200 MB preview cache; the limit is exact (checked just before each send). | `1024` |
 | `DISPLAY_NAME`, `STATUS_TEXT` | Name and status text of the Delta Chat bot account, set at start (empty = the name saved by `init dc`, else "TG Bridge" for the name; the status text is left alone). | *(empty)* |
 
 Every setting must also be listed in the `environment` section of `docker-compose.yml`, otherwise it never reaches the container (`tests/test_deploy_files.py` checks this). `.env.example` shows all of them.

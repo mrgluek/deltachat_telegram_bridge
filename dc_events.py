@@ -42,8 +42,8 @@ from telegram import ReactionTypeEmoji
 from formatting import TelegramRichPost, get_dc_help_text, _truncate, _format_telegram_entities
 from caching import _get_content_hash
 from media import _extract_telethon_rich_message, _with_rich_post_inputs
-from dc_helpers import async_update_channels_dc, _get_tg_chat_desc, _dc_reply_with_stats, _parse_chat_info_is_private, reply_context, is_privileged_sender
-from security import _rate_limit_exceeded, allow_command as security_allow_command, owner_notice_allowed, filtered_sender_fp, _wait_for_global_dc_rate_limit, _is_rate_limited, DC_FALLBACK_PATTERN, _consume_bot_initiated_delete, _is_deletion_rate_limited, DELETE_SYNC_MAX, DELETE_SYNC_WINDOW
+from dc_helpers import async_update_channels_dc, _get_tg_chat_desc, _dc_reply_with_stats, _parse_chat_info_is_private, reply_context, is_privileged_sender, cached_privilege
+from security import allow_command_reply, _rate_limit_exceeded, allow_command as security_allow_command, owner_notice_allowed, filtered_sender_fp, _wait_for_global_dc_rate_limit, _is_rate_limited, DC_FALLBACK_PATTERN, _consume_bot_initiated_delete, _is_deletion_rate_limited, DELETE_SYNC_MAX, DELETE_SYNC_WINDOW
 from relay import async_relay_to_tg, _delete_tg_message
 
 logger = logging.getLogger("tg_dc_bridge")
@@ -82,7 +82,8 @@ _preview_budget_lock = threading.Lock()
 # Bytes delivered by previews that strangers asked for. Every delivered file is also copied into the
 # core's blob directory (kept DELETE_DEVICE_AFTER, 7 days by default), which the cache-dir cap does
 # not cover: worst case on disk is about PREVIEW_DAILY_MB x 7 days plus one 50 MB package per
-# concurrent preview. The owner and sub-admins are exempt.
+# concurrent preview (the bytes are reserved when the file is about to be sent, so concurrent previews
+# cannot overshoot). The owner and sub-admins are exempt.
 def _env_mb(name: str, default: int) -> int:
     try:
         return max(1, int(os.environ.get(name, default)))
@@ -95,21 +96,54 @@ _preview_bytes = collections.deque()   # (monotonic time, bytes)
 _preview_privileged = contextvars.ContextVar("preview_privileged", default=False)
 
 
+class _PreviewBudgetExceeded(Exception):
+    """The daily byte budget would be exceeded by this file."""
+
+
+_preview_bytes_total = 0   # running sum of _preview_bytes
+
+
+def _expire_preview_bytes(now) -> int:
+    """Drop entries older than a day from the deque and the running total (call with the lock held)."""
+    global _preview_bytes_total
+    while _preview_bytes and now - _preview_bytes[0][0] >= 86400:
+        _preview_bytes_total -= _preview_bytes.popleft()[1]
+    if not _preview_bytes:
+        _preview_bytes_total = 0
+    return _preview_bytes_total
+
+
 def _preview_bytes_today() -> int:
-    now = time.monotonic()
     with _preview_budget_lock:
-        while _preview_bytes and now - _preview_bytes[0][0] >= 86400:
-            _preview_bytes.popleft()
-        return sum(b for _t, b in _preview_bytes)
+        return _expire_preview_bytes(time.monotonic())
 
 
 def _count_preview_bytes(path) -> None:
+    global _preview_bytes_total
     try:
         size = os.path.getsize(path)
     except (OSError, TypeError):
         return
     with _preview_budget_lock:
         _preview_bytes.append((time.monotonic(), size))
+        _preview_bytes_total += size
+
+
+def _reserve_preview_bytes(path) -> bool:
+    """Check and count the bytes of a file about to be delivered, in one step: concurrent previews
+    cannot overshoot the daily budget (the check at the start of a preview is only an early exit)."""
+    global _preview_bytes_total
+    try:
+        size = os.path.getsize(path)
+    except (OSError, TypeError):
+        return True
+    with _preview_budget_lock:
+        now = time.monotonic()
+        if _expire_preview_bytes(now) + size > PREVIEW_DAILY_BYTES:
+            return False
+        _preview_bytes.append((now, size))
+        _preview_bytes_total += size
+        return True
 
 
 def _allow_global_preview_work() -> bool:
@@ -222,7 +256,8 @@ def _limit_preview_work(func):
 async def _send_preview_reply(bot, accid, chat_id, msg_data):
     import bot as _bot_module
     if getattr(msg_data, "file", None) and not _preview_privileged.get():
-        _count_preview_bytes(msg_data.file)
+        if not _reserve_preview_bytes(msg_data.file):
+            raise _PreviewBudgetExceeded()
     await _wait_for_global_dc_rate_limit()
     return await asyncio.to_thread(_bot_module._dc_send_msg_with_stats, bot, accid, chat_id, msg_data)
 
@@ -259,6 +294,11 @@ async def _async_handle_direct_tg_post(bot, accid: int, dc_chat_id: int, usernam
             post_type = cached.get("post_type")
             text = cached.get("text") or ""
             file_path = cached.get("file_path")
+            if post_type in ("webxdc", "photo", "text") and not _preview_privileged.get() and not allow_command_reply():
+                # a cached preview costs no fetch, but it is still a send: strangers share one reply budget
+                logger.info(f"Direct TG post @{clean_username}/{post_id}: cached reply dropped, global reply budget used up")
+                _react(bot, accid, dc_msg_id, "⛔")
+                return
             if post_type in ("webxdc", "photo") and file_path and os.path.exists(file_path):
                 if over_byte_budget:
                     logger.info(f"Direct TG post @{clean_username}/{post_id}: daily preview byte budget used up; not sending the file")
@@ -413,6 +453,9 @@ async def _async_handle_direct_tg_post(bot, accid: int, dc_chat_id: int, usernam
 
         logger.warning(f"Could not extract content for direct post link @{clean_username}/{post_id}")
         _react(bot, accid, dc_msg_id, "❌")
+    except _PreviewBudgetExceeded:
+        logger.info(f"Direct TG post @{clean_username}/{post_id}: daily preview byte budget would be exceeded; not sending the file")
+        _react(bot, accid, dc_msg_id, "⛔")
     except Exception as e:
         logger.error(f"Error handling direct Telegram post @{clean_username}/{post_id}: {e}", exc_info=True)
         _react(bot, accid, dc_msg_id, "❌")
@@ -541,7 +584,7 @@ def _handle_dc_message(bot, accid, event):
     cmd = text.split()[0] if text else ""
 
     # /channelN, /channelNqr and /channelsyncN are commands too: the same per-sender limit applies
-    if cmd.startswith("/channel") and any(c.isdigit() for c in cmd) and not security_allow_command((accid, from_id)) and not is_privileged_sender(bot, accid, from_id):
+    if cmd.startswith("/channel") and any(c.isdigit() for c in cmd) and not security_allow_command((accid, from_id)) and cached_privilege(accid, from_id) is not True:
         logger.info(f"Command {cmd[:20]} from contact {from_id} dropped: per-sender command limit")
         return
 
@@ -636,15 +679,11 @@ def _handle_dc_message(bot, accid, event):
                     tg_username = ch.get('tg_channel_username')
                     link_part = f" (t.me/{tg_username})" if tg_username else ""
                     
+                    # The reply is queued and sent later: it deletes tmp_path itself afterwards
                     _dc_reply_with_stats(bot, accid, dc_chat_id, MsgData(
                         text=f"📷 QR Code for **{title}**{link_part}", 
                         file=tmp_path
-                    ))
-                    
-                    try:
-                        os.unlink(tmp_path)
-                    except Exception:
-                        pass
+                    ), cleanup=tmp_path)
                 else:
                     title = ch.get('title')
                     if not title:

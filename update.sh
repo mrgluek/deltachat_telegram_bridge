@@ -63,6 +63,41 @@ else
     fail "Both GitHub and Forgejo are unreachable (or a release tag was moved, see above)!"
 fi
 
+# --- CONTAINER HEALTH ---
+# State of the bridge container: "<id> <running> <restarting> <restart count>", or nothing.
+# The last id and count are kept in HEALTH_STATE_FILE (untracked and git-ignored, in this directory,
+# so `git reset --hard` leaves it alone) to see whether the restart count grew since the last run.
+HEALTH_STATE_FILE="${HEALTH_STATE_FILE:-.update_health_state}"
+container_state() {
+    local cid
+    cid=$(docker compose ps -q bridge 2>/dev/null | head -n 1)
+    [ -n "$cid" ] && docker inspect -f '{{.Id}} {{.State.Running}} {{.State.Restarting}} {{.RestartCount}}' "$cid" 2>/dev/null
+}
+record_container_state() {
+    local st
+    st=$(container_state || true)
+    [ -n "$st" ] && echo "${st%% *} ${st##* }" > "$HEALTH_STATE_FILE"
+    return 0
+}
+check_container_health() {
+    local st last last_id last_count
+    st=$(container_state || true)
+    last=$(cat "$HEALTH_STATE_FILE" 2>/dev/null || true)
+    last_id=${last%% *}
+    last_count=${last##* }
+    # shellcheck disable=SC2086
+    set -- $st
+    record_container_state
+    if [ -z "$st" ] || [ "$2" != "true" ] || [ "$3" != "false" ]; then
+        docker compose logs --tail 30 bridge 2>&1 || true
+        fail "The container is not running or is restarting (id/running/restarting/restarts: ${st:-not found}). Roll back with UPDATE_REF=<previous tag> in .env.local."
+    fi
+    if [ -n "$last" ] && [ "$1" = "$last_id" ] && [ "$4" -gt "${last_count:-0}" ]; then
+        docker compose logs --tail 30 bridge 2>&1 || true
+        fail "The container restarted ${last_count} -> $4 times since the last run ($1). Roll back with UPDATE_REF=<previous tag> in .env.local."
+    fi
+}
+
 # --- WHAT TO DEPLOY ---
 if [ -z "$UPDATE_REF" ]; then
     TAG=$(git tag -l 'v*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1 || true)
@@ -112,26 +147,17 @@ if [ "$LOCAL" != "$REMOTE" ] || [ "$FORCE" = true ]; then
     docker compose up -d --build
     docker image prune -f
     # A container that exits at once (a bad image, a permission problem) is restarted in a loop by
-    # `restart: unless-stopped`; `up -d` still succeeds. Wait, then check that it is running, is not
-    # restarting and has not restarted since it was created.
-    container_state() {
-        local cid
-        cid=$(docker compose ps -q bridge 2>/dev/null | head -n 1)
-        [ -n "$cid" ] && docker inspect -f '{{.State.Running}} {{.State.Restarting}} {{.RestartCount}}' "$cid" 2>/dev/null
-    }
-    BASE_STATE=$(container_state || true)
-    BASE_RESTARTS=${BASE_STATE##* }
+    # `restart: unless-stopped`; `up -d` still succeeds. Take the state now as the baseline, wait,
+    # then run the same check as every other run.
+    record_container_state
     sleep "${HEALTH_WAIT:-60}"
-    STATE=$(container_state || true)
-    # shellcheck disable=SC2086
-    set -- $STATE
-    if [ "$1" != "true" ] || [ "$2" != "false" ] || [ "$3" != "${BASE_RESTARTS:-0}" ]; then
-        docker compose logs --tail 30 bridge 2>&1 || true
-        fail "The container is not healthy after the update (running/restarting/restarts: ${STATE:-unknown}). Roll back with UPDATE_REF=<previous tag> in .env.local."
-    fi
+    check_container_health "after the update"
     echo "✅ Updated, restarted, and cleaned up old images: $(git describe --tags --always). Container is running."
 else
-    echo "✅ Already on $WHAT (via $ACTIVE_REMOTE). Use -f to force rebuild."
+    # The same check on every run: without it the next cron run would report success for a
+    # bridge that is still restarting in a loop.
+    check_container_health "on this run"
+    echo "✅ Already on $WHAT (via $ACTIVE_REMOTE), container is running. Use -f to force rebuild."
 fi
 
 hc_ping

@@ -73,6 +73,11 @@ class TestContainerHardening(unittest.TestCase):
             self.assertIn(pkg, build)
         self.assertGreaterEqual(build.count("--hash=sha256:"), 3)
 
+    def test_ci_installs_the_way_the_dockerfile_does(self):
+        ci = (ROOT / ".github" / "workflows" / "tests.yml").read_text()
+        self.assertIn("--require-hashes -r build-requirements.txt", ci)
+        self.assertIn("--no-build-isolation -r requirements.txt", ci)
+
     def test_no_database_file_is_tracked_and_databases_are_ignored(self):
         self.assertIn("*.db", (ROOT / ".gitignore").read_text())
         out = __import__("subprocess").run(["git", "ls-files", "*.db"], cwd=ROOT, capture_output=True, text=True)

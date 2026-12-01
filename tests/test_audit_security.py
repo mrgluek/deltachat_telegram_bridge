@@ -238,6 +238,18 @@ class TestInitadminMigration(TempDb):
         with patch.object(dc_helpers, "_get_contact_fingerprint", return_value="C" * 40):
             self.assertTrue(dc_helpers._is_dc_admin(b, 1, 7))
 
+    def test_an_address_only_owner_who_also_has_a_telegram_owner_can_still_bind_the_key(self):
+        database.set_config("admin_tg_id", "555")
+        sent = self.initadmin("owner@example.org", "E" * 40)
+        self.assertTrue(any("You are now the admin" in t for t in sent), sent)
+        self.assertEqual(database.get_admin_fingerprint(), "E" * 40)
+
+    def test_a_stranger_is_still_refused_when_a_telegram_owner_is_set(self):
+        database.set_config("admin_tg_id", "555")
+        sent = self.initadmin("stranger@example.org", "F" * 40)
+        self.assertTrue(any("already set" in t for t in sent), sent)
+        self.assertIsNone(database.get_admin_fingerprint())
+
     def test_another_address_cannot_claim_it(self):
         sent = self.initadmin("stranger@example.org", "D" * 40)
         self.assertTrue(any("already set" in t for t in sent), sent)

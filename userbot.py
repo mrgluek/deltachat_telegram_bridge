@@ -415,6 +415,7 @@ async def reconcile_channel_detailed(chan: dict, force: bool = False, hint=None)
     # Posts already waiting in the channel queue are not "missed".
     floor_id = max(last_id, _queued_floor(tg_id))
     recover = _recovery_floor(tg_id)
+    drop_gen = _drop_generation.get(_chan_key(tg_id), 0)
     if recover is not None:
         floor_id = min(floor_id, recover)   # posts dropped from a full queue: start below the gap
     if latest_id <= floor_id:
@@ -458,7 +459,7 @@ async def reconcile_channel_detailed(chan: dict, force: bool = False, hint=None)
 
     if recover is not None:
         key = _chan_key(tg_id)
-        if _dropped_from.get(key) == recover:   # no new drops while we fetched
+        if _drop_generation.get(key, 0) == drop_gen:   # no new post was dropped while we fetched
             if missed_count > fetch_limit and missed_msgs:
                 _dropped_from[key] = max(m.id for m in missed_msgs)   # the gap is longer than one fetch: go on next pass
             else:
@@ -861,6 +862,7 @@ def _is_bridged_userbot_chat(chat_id, event):
 USERBOT_QUEUE_MAX = 500
 _queue_overflow_logged: dict = {}
 _dropped_from: dict = {}   # chat key -> the id just below the lowest dropped new post
+_drop_generation: dict = {}   # chat key -> how many new posts were dropped so far (detects drops during a fetch)
 
 
 def _note_dropped_post(tg_channel_id, event_data) -> None:
@@ -868,6 +870,7 @@ def _note_dropped_post(tg_channel_id, event_data) -> None:
     if isinstance(msg_id, int) and msg_id > 0:
         key = _chan_key(tg_channel_id)
         _dropped_from[key] = min(_dropped_from.get(key, msg_id - 1), msg_id - 1)
+        _drop_generation[key] = _drop_generation.get(key, 0) + 1
 
 
 def _recovery_floor(tg_channel_id):

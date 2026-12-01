@@ -47,14 +47,14 @@ case "$1 $2" in
   "compose ps") echo cid123 ;;
   "inspect -f")
     n=$(cat "$FAKE_COUNT" 2>/dev/null || echo 0); echo $((n+1)) > "$FAKE_COUNT"
-    if [ "$n" -eq 0 ]; then echo "true false 0"; else cat "$FAKE_AFTER"; fi ;;
+    if [ "$n" -eq 0 ]; then echo "cid123 true false 0"; else cat "$FAKE_AFTER"; fi ;;
 esac
 """)
         for tool in ("docker", "curl"):
             (self.bin / tool).chmod(0o755)
         self.log = t / "fake.log"
         self.after = t / "after_state"
-        self.after.write_text("true false 0\n")
+        self.after.write_text("cid123 true false 0\n")
         (self.deploy / ".env.local").write_text(
             f"VERIFY_TAGS=1\nALLOWED_SIGNERS={t / 'allowed_signers'}\nHEALTH_WAIT=0\nMONITOR_URL=https://ping.example/x\n")
         run(["git", "checkout", "-q", "v1.0.0"], self.deploy)
@@ -110,24 +110,62 @@ esac
         res = self.update()
         return res, self.log.read_text()
 
+    def run_again(self, state, first=False):
+        """A later cron run: the tag has not changed, the fake docker reports `state` (a restarted
+        container keeps its id and a bigger count)."""
+        (Path(self.tmp) / "count").write_text("1\n")    # skip the baseline answer: the next inspect is the "after" one
+        self.after.write_text(state + "\n")
+        self.log.unlink(missing_ok=True)
+        return self.update()
+
+    def test_the_next_run_still_reports_a_container_that_keeps_restarting(self):
+        res, log = self.deploy_with_state_after("cid123 true false 0")
+        self.assertEqual(res.returncode, 0, res.stdout)
+        res = self.run_again("cid123 true false 2")           # restarted twice since the last run
+        self.assertNotEqual(res.returncode, 0, res.stdout)
+        self.assertIn("restarted 0 -> 2", res.stdout)
+        self.assertIn("https://ping.example/x/fail", self.log.read_text())
+        res = self.run_again("cid123 true false 5")           # and keeps going
+        self.assertNotEqual(res.returncode, 0)
+        res = self.run_again("cid123 true true 5")            # restarting right now
+        self.assertNotEqual(res.returncode, 0)
+
+    def test_a_steady_healthy_container_pings_success_on_every_run(self):
+        res, log = self.deploy_with_state_after("cid123 true false 0")
+        self.assertEqual(res.returncode, 0, res.stdout)
+        for _ in range(3):
+            res = self.run_again("cid123 true false 0")
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIn("Already on", res.stdout)
+            self.assertNotIn("/fail", self.log.read_text())
+
+    def test_a_stopped_or_missing_container_is_reported_on_a_later_run(self):
+        self.deploy_with_state_after("cid123 true false 0")
+        res = self.run_again("cid123 false false 0")
+        self.assertNotEqual(res.returncode, 0)
+
     def test_a_healthy_container_reports_success(self):
-        res, log = self.deploy_with_state_after("true false 0")
+        res, log = self.deploy_with_state_after("cid123 true false 0")
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertNotIn("/fail", log)
 
-    def test_a_container_in_a_restart_loop_is_reported_as_a_failure(self):
-        for state in ("true true 0", "false false 0", "true false 3"):
-            with self.subTest(state=state):
-                res, log = self.deploy_with_state_after(state)
-                self.assertNotEqual(res.returncode, 0, res.stdout)
-                self.assertIn("not healthy", res.stdout)
-                self.assertIn("https://ping.example/x/fail", log)
-                self.log.unlink()
-                # next subtest needs a fresh release tag on the same repo state
-                run(["git", "checkout", "-q", "v1.0.0"], self.deploy)
-                run(["git", "tag", "-d", "v1.0.1"], self.origin)
-                run(["git", "tag", "-d", "v1.0.1"], self.deploy, check=False)
-                run(["git", "reset", "-q", "--hard", "HEAD~1"], self.origin)
+    def assert_failed_deploy(self, state):
+        res, log = self.deploy_with_state_after(state)
+        self.assertNotEqual(res.returncode, 0, res.stdout)
+        self.assertIn("not running or is restarting", res.stdout)
+        self.assertIn("https://ping.example/x/fail", log)
+
+    def test_a_container_restarting_right_now_is_reported_as_a_failure(self):
+        self.assert_failed_deploy("cid123 true true 0")
+
+    def test_an_exited_container_is_reported_as_a_failure(self):
+        self.assert_failed_deploy("cid123 false false 0")
+
+    def test_a_container_that_restarted_during_the_wait_is_reported_as_a_failure(self):
+        res, log = self.deploy_with_state_after("cid123 true false 3")
+        self.assertNotEqual(res.returncode, 0, res.stdout)
+        self.assertIn("restarted 0 -> 3", res.stdout)
+        self.assertIn("https://ping.example/x/fail", log)
 
 
 if __name__ == "__main__":

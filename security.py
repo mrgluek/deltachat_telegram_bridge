@@ -590,6 +590,14 @@ def owner_notice_allowed(kind: str, key=None, per_key_seconds: float = 3600, max
         return True
 
 
+def recent_command_count(sender_key) -> int:
+    """How many commands this sender has made in the current window (no side effect)."""
+    now = time.monotonic()
+    with _command_hits_lock:
+        q = _command_hits.get(sender_key)
+        return sum(1 for t in q if now - t < COMMAND_RATE_WINDOW) if q else 0
+
+
 _rate_limits: dict[int, list[float]] = defaultdict(list)
 
 

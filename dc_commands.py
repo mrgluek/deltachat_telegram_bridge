@@ -54,7 +54,7 @@ import group_watch
 import userbot
 from caching import get_cached_channels_text, set_cached_channels_text, _clear_dc_caches, _invalidate_dc_channel_cache, invalidate_channels_cache, _get_cached_last_msg_id
 from live_locations import get_live_location
-from dc_helpers import async_update_channels_dc, _userbot_leave_chat, _dc_reply_with_stats, _dc_send_async, reply_context, is_privileged_sender, _parse_chat_info_is_private, _bot_has_owner
+from dc_helpers import async_update_channels_dc, _userbot_leave_chat, _dc_reply_with_stats, _dc_send_async, reply_context, is_privileged_sender, cached_privilege, _parse_chat_info_is_private, _bot_has_owner
 from tg_events import _add_channel_bridge, _send_bot_message
 from userbot import sync_userbot_channels, run_channel_catchup, _channel_workers, _channel_queues
 
@@ -84,10 +84,14 @@ def _install_command_rate_limit(cli) -> None:
             @functools.wraps(func)
             def gated(bot, accid, ev):
                 sender = (accid, getattr(getattr(ev, "msg", None), "from_id", None))
-                if not security.allow_command(sender) and not is_privileged_sender(bot, accid, sender[1]):
-                    # The owner and sub-admins are never held to the per-sender limit
+                if not security.allow_command(sender) and cached_privilege(accid, sender[1]) is not True:
+                    # Over the limit: dropped without any RPC. The owner and sub-admins are never held
+                    # to it; their privilege is known from the minute before (looked up below once a
+                    # sender gets near the limit, and by every reply)
                     logger.info(f"Command {getattr(ev, 'command', '')} from contact {sender[1]} dropped: per-sender command limit")
                     return None
+                if security.recent_command_count(sender) >= security.COMMAND_RATE_MAX - 1:
+                    is_privileged_sender(bot, accid, sender[1])   # prime the cache while the sender is still allowed
                 with reply_context(bot, accid, sender[1]):
                     return func(bot, accid, ev)
             decorator(gated)
@@ -216,7 +220,8 @@ def initadmin_command(bot, accid, event):
         if sender_addr != admin_email:
             _dc_reply_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ Admin is already set. Use `set_admin.py` on the server to change."))
             return
-    if database.get_config("admin_tg_id"):
+    elif database.get_config("admin_tg_id"):
+        # (an address-only DC owner is migrated above, whether or not a Telegram owner is set too)
         _dc_reply_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ The bot already has an owner (set in Telegram). Use `set_admin.py` on the server to set the Delta Chat admin."))
         return
 
