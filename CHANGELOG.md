@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.40.1] - 2026-12-01
+
+Hotfix for a regression in 2.40.0.
+
+### Fixed
+- **A Telegram group album arrived in Delta Chat as an album with empty photos** (and without its videos and the sender's icon). Since 2.40.0 (deployed 2026-12-01 09:21 UTC) the album builder passed the bot's own downloaded files (`data/tmp/tmp*.jpg`) to the image and video helpers, which since the fix for audit finding M1 only accepted local files inside the rich-post input directory; every other path was treated as a URL and logged as `SSRF guard: Rejected unsafe image URL: /app/data/tmp/...`. Albums posted in that window were sent without images; they are not re-sent.
+- The bot's own downloads are now marked by origin: `formatting.LocalFile`, a path type that only the album download code creates (Bot API and userbot fallback items, and the sender's avatar). A file of that type is embedded directly if it still resolves, symlinks followed, to a regular file inside the bot's temp directory. A string scraped from Telegram or web content is a plain `str` and still never counts as a local path (M1 stays closed), and an oversized image (`ImageTooLarge`) is still refused.
+- Channel posts, single photos, stickers, videos and link previews were not affected (checked one by one; list in the pull request).
+
+No new settings. No new timers or per-item work (one `realpath` and `isfile` per album file).
+
 ## [2.40.0] - 2026-11-30
 
 Security and load release: all 15 findings of the 2026-11-30 audit of v2.39.0 (3 high, 8 medium, 4 low). Production size when checked (2026-11-30): 67 channels, 12 bridges, 10,000 `message_map` rows, 17 polls. The tests use 250 channels and 12,000 rows.

@@ -22,7 +22,7 @@ import database
 from deltachat2 import MsgData
 
 from caching import _get_content_hash
-from formatting import TelegramRichPost, TelegramRichVideo, _format_telegram_entities, _group_sender_name, _truncate
+from formatting import LocalFile, TelegramRichPost, TelegramRichVideo, _format_telegram_entities, _group_sender_name, _truncate
 from media import _download_via_userbot
 from security import (
     retry_async,
@@ -146,14 +146,15 @@ async def _download_item(item, tg_chat_id):
 
     try:
         await retry_async(_bot_api_download)
-        return path
+        return LocalFile(path)
     except Exception as e:
         logger.warning(f"Album item {message.message_id} in {tg_chat_id}: Bot API download failed ({type(e).__name__}), trying userbot")
     try:
         os.unlink(path)
     except OSError:
         pass
-    return await _download_via_userbot(tg_chat_id, message.message_id, suffix=suffix)
+    via_userbot = await _download_via_userbot(tg_chat_id, message.message_id, suffix=suffix)
+    return LocalFile(via_userbot) if via_userbot else None
 
 
 async def _download_author_avatar(message):
@@ -167,13 +168,11 @@ async def _download_author_avatar(message):
     sender = message.from_user
     if not sender:
         return None
-    path = await _avatar_via_bot_api(message, sender)
-    if path:
-        return path
-    path = await _avatar_via_userbot(message, sender)
+    path = await _avatar_via_bot_api(message, sender) or await _avatar_via_userbot(message, sender)
     if not path:
         logger.info(f"Album: no profile photo for {sender.id} from the Bot API or the userbot, using the default icon")
-    return path
+        return None
+    return LocalFile(path)
 
 
 async def _avatar_via_bot_api(message, sender):
