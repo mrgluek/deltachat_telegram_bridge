@@ -1677,7 +1677,7 @@ class TgTarget(NamedTuple):
 
 
 _TG_URL_RE = re.compile(r"^(?:https?://)?(?:www\.)?(?:t|telegram)\.me(?:/(.*))?$", re.IGNORECASE)
-_TG_USERNAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{3,30}[A-Za-z0-9]$")   # 5-32 characters
+_TG_USERNAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{1,30}[A-Za-z0-9]$")   # 3-32 characters (short ones exist: @gif, @bing, 4-character Fragment names)
 _TG_NUMERIC_RE = re.compile(r"^[+-]?[0-9]+$")
 _TG_INVITE_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 

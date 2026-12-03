@@ -31,6 +31,9 @@ class TestParseTgTarget(unittest.TestCase):
         # plain names
         ("@retra", U("retra")), ("retra", U("retra")), ("  @retra  ", U("retra")),
         ("@Retra_News", U("Retra_News")),
+        # short names that exist (official bots, 4-character Fragment names)
+        ("gif", U("gif")), ("@wiki", U("wiki")), ("t.me/bing", U("bing")), ("@imdb", U("imdb")),
+        ("@abcd", U("abcd")), ("t.me/abcd/", U("abcd")),
         # t.me forms
         ("https://t.me/retra", U("retra")), ("http://t.me/retra", U("retra")),
         ("t.me/retra", U("retra")), ("t.me/retra/", U("retra")),
@@ -56,7 +59,7 @@ class TestParseTgTarget(unittest.TestCase):
     INVALID = [
         "", "   ", "\t\n", None, 123, "@", "@@retra", "t.me", "t.me/", "https://t.me/", "https://t.me//",
         "t.me/s", "t.me/s/", "t.me/joinchat", "t.me/joinchat/", "t.me/+", "t.me/?x=y", "t.me/#x",
-        "abc", "@abcd", "t.me/abcd",                      # shorter than 5 characters
+        "a", "ab", "@a", "@ab", "t.me/a", "t.me/ab",     # shorter than 3 characters
         "1abcde", "_abcde", "t.me/1retra", "abcde_",      # must start with a letter, not end with _
         "a" * 33, "re tra", "retra foo", "t.me/re tra",
         "re-tra", "retra.", "ретра_новости", "retra​",
@@ -78,7 +81,8 @@ class TestParseTgTarget(unittest.TestCase):
     def test_length_limits(self):
         self.assertEqual(parse_tg_target("a" * 5), U("a" * 5))
         self.assertEqual(parse_tg_target("a" * 32), U("a" * 32))
-        self.assertIsNone(parse_tg_target("a" * 4))
+        self.assertEqual(parse_tg_target("a" * 3), U("a" * 3))
+        self.assertIsNone(parse_tg_target("a" * 2))
         self.assertIsNone(parse_tg_target("a" * 33))
 
 
@@ -140,7 +144,7 @@ class TestChanneladd(unittest.TestCase):
         self.assertIn('corresponding to "retra" & <more>', dc)
 
     def test_invalid_targets_never_reach_a_lookup(self):
-        for raw in ("", "   ", "t.me/", "https://t.me//", "t.me/s/", "abc", "t.me/abcd"):
+        for raw in ("", "   ", "t.me/", "https://t.me//", "t.me/s/", "ab", "t.me/a"):
             with self.subTest(raw=raw):
                 ub, ctx = _patched_bot(Exception("must not be called"))
                 with ctx:
