@@ -48,6 +48,7 @@ from caching import (
     _invalidate_dc_channel_cache,
     _get_content_hash,
 )
+from formatting import parse_tg_target
 from security import _is_deletion_rate_limited, DELETE_SYNC_MAX, DELETE_SYNC_WINDOW, _mark_processed, _is_edit_debounced
 from logging_setup import _handle_channel_access_revoked, _send_admin_dc_message_bg
 
@@ -478,7 +479,13 @@ async def run_channel_catchup(target: str | None = None, is_html: bool = False) 
         return "No channels configured." if not is_html else "<i>No channels configured.</i>"
 
     if target:
-        clean_target = target.strip().lstrip('@').lower()
+        parsed = parse_tg_target(target)
+        if parsed is None:
+            return (f"❌ Could not read '{target}' as a channel (use @name, a t.me link, an ID or the channel number)." if not is_html
+                    else f"❌ Could not read '<code>{html.escape(target)}</code>' as a channel (use @name, a t.me link, an ID or the channel number).")
+        if parsed.kind == "invite":
+            return "❌ Invite links cannot name a bridged channel."
+        clean_target = str(parsed.value).lower()
         matched = []
         for ch in channels:
             ch_uname = (ch.get('tg_channel_username') or '').lower()

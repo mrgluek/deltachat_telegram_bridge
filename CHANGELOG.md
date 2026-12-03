@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.40.2] - 2026-12-03
+
+Patch release for two bugs seen in production on 2026-12-03: the link bug has been there since 2.39.0, the avatar bug since 2.40.0.
+
+### Fixed
+- **`/channeladd https://t.me/retra/` (a trailing slash) answered `Failed to resolve chat/bot (Userbot error): Cannot find any entity corresponding to ""`.** The link was cut with `split('/')[-1]`, which is empty after a trailing slash, and the empty name was looked up. All channel and chat references now go through one parser, `formatting.parse_tg_target`: `@name`, `name`, `t.me/name`, `http(s)://`, `www.`, `telegram.me`, a trailing slash, `?query`, `#fragment`, the `t.me/s/name` web preview, a `t.me/name/123` post link and numeric IDs. The result is checked against Telegram's username rules (5-32 characters of letters, digits and `_`, starting with a letter, not ending in `_`). An empty or invalid reference gets a usage reply and is never looked up.
+- The parser is used by `/channeladd` (Delta Chat and Telegram), `/userbotjoin` (both; invite links `t.me/+hash` and `t.me/joinchat/hash` still go to the invite path), `/botsend` (both), `/catchup` and `/reconcile` (both), and `/bridge` on Delta Chat (numeric chat ID only, as before). `/catchup` and `/botsend` now also accept a `t.me` link. `/channeladd` with an invite link now says to use `/userbotjoin` first instead of looking up the hash as a name.
+- **Delta Chat replies showed `&quot;` for a quote.** The reply is built as HTML and converted for Delta Chat, which converted `&lt;`, `&gt;` and `&amp;` but not `&quot;` or `&#x27;`. `to_dc_markdown` now converts all of them, in one pass and only after the tags are replaced, so text that was escaped (user or Telegram text) stays literal text: `&lt;b&gt;` becomes the characters `<b>`, never bold, and `&amp;lt;` becomes `&lt;`, not `<`.
+
+- **A new channel got no avatar: `Could not copy avatar for ...: [Errno 30] Read-only file system: 'tmp_avatar_-100....jpg'`.** Since the read-only root file system of 2.40.0, `/channeladd` wrote the downloaded channel photo to a relative path in `/app`. It now goes to the bot's temp directory (`TMPDIR`, `data/tmp`) and is removed afterwards, also on an error. The userbot fallback called Telethon's `download_profile_photo` without `file=`, which saves into the working directory too; it now gets a temp file as well. The same two fixes are in `/channelssync` (`async_update_channels_dc`), which also left its temp file behind when an error came before the compare step; and `restore_channels.py` (a manual recovery script) now uses the system temp directory. Every other file write was checked (list in the pull request) and already used `TMPDIR` or `data/`.
+- A channel added while this bug was live (for example "r/ретранслятор") keeps no avatar until `/channelssync N` (N is the channel number from `/channels`; also `/channelssyncN`) is sent once by the admin in Delta Chat. Nothing re-syncs avatars on restart or on a timer; only a Telegram photo change in the channel (userbot service message) updates it, and that is future changes only.
+
+No new settings, no new timers, no per-item network or database work (a regex per command call; one local `mkstemp` and `unlink` per channel that has an avatar, in the manual `/channelssync` loop that already makes several Telegram calls per channel).
+
 ## [2.40.1] - 2026-12-01
 
 Hotfix for a regression in 2.40.0.

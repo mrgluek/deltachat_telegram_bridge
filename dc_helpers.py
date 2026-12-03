@@ -11,6 +11,7 @@ import collections
 import logging
 import os
 import re
+import tempfile
 import threading
 import time
 from dataclasses import dataclass
@@ -50,6 +51,15 @@ def _get_tg_chat_desc(tg_chat_id: int) -> str:
     except Exception:
         pass
     return str(tg_chat_id)
+
+
+def _new_avatar_temp_path(created: list) -> str:
+    """An empty .jpg in the bot's temp dir (TMPDIR, data/tmp) for a channel avatar download; the
+    working directory is read-only since 2.40.0. The path is added to `created` for cleanup."""
+    fd, path = tempfile.mkstemp(suffix=".jpg")
+    os.close(fd)
+    created.append(path)
+    return path
 
 
 async def async_update_channels_dc(bot, accid, reply_chat_id, target_channel_id=None):
@@ -93,13 +103,14 @@ async def async_update_channels_dc(bot, accid, reply_chat_id, target_channel_id=
             try:
                 new_title = None
                 avatar_path = None
+                avatar_tmps = []   # temp files made for this channel, removed at the end, also on an error
 
                 # Try fetching via Telegram Bot API first
                 try:
                     chat = await _bot_module.tg_app.bot.get_chat(target_tg)
                     new_title = chat.title
                     if chat.photo:
-                        avatar_path = f"tmp_avatar_{tg_channel_id}.jpg"
+                        avatar_path = _new_avatar_temp_path(avatar_tmps)
                         avatar_file = await chat.photo.get_big_file()
                         await avatar_file.download_to_drive(custom_path=avatar_path)
                     
@@ -115,7 +126,7 @@ async def async_update_channels_dc(bot, accid, reply_chat_id, target_channel_id=
                     if _bot_module.userbot_client and _bot_module.userbot_client.is_connected():
                         entity = await asyncio.wait_for(_bot_module.userbot_client.get_entity(tg_channel_id), timeout=15.0)
                         new_title = entity.title
-                        avatar_path = await asyncio.wait_for(_bot_module.userbot_client.download_profile_photo(tg_channel_id), timeout=30.0)
+                        avatar_path = await asyncio.wait_for(_bot_module.userbot_client.download_profile_photo(tg_channel_id, file=_new_avatar_temp_path(avatar_tmps)), timeout=30.0)
                         
                         # Fetch and update subscriber count via Userbot
                         try:
@@ -159,13 +170,15 @@ async def async_update_channels_dc(bot, accid, reply_chat_id, target_channel_id=
                         logger.info(f"Updated DC chat {dc_chat_id} profile image")
                     else:
                         logger.debug(f"DC chat {dc_chat_id} profile image is already up-to-date")
-                    try: os.unlink(avatar_path)
-                    except: pass
                 
                 updated_count += 1
             except Exception as ch_err:
                 logger.error(f"Failed to update channel {target_tg}: {ch_err}")
                 error_count += 1
+            finally:
+                for tmp in avatar_tmps:
+                    try: os.unlink(tmp)
+                    except OSError: pass
 
         summary = f"✅ Channel update complete!\nUpdated: {updated_count}\nErrors: {error_count}"
         await asyncio.to_thread(bot.rpc.send_edit_request, accid, status_msg_id, summary)
