@@ -68,7 +68,7 @@ from caching import (
     invalidate_channels_cache,
     _get_content_hash,
 )
-from formatting import _format_telegram_entities, _truncate, _format_poll_text, _group_sender_name
+from formatting import parse_tg_target, _format_telegram_entities, _truncate, _format_poll_text, _group_sender_name
 from media import (
     _sticker_file_info,
     _extract_public_tg_post,
@@ -197,23 +197,18 @@ async def _add_channel_bridge(target: str, creator_tg_id: int | None = None, cre
     if not _bot_module.dc_bot_instance or not _bot_module.dc_accid:
         return "❌ Error: Delta Chat bot not initialized."
 
-    username = target.strip()
-    is_numeric = False
-    numeric_id = 0
-    
-    # Support t.me links
-    if "t.me/" in username:
-        username = username.split('/')[-1]
-    
-    if username.startswith('@'):
-        username = username[1:]
-    
-    try:
-        numeric_id = int(username)
-        is_numeric = True
-    except ValueError:
-        pass
-    
+    parsed = parse_tg_target(target)
+    if parsed is None:
+        return ("❌ Could not read that as a Telegram channel or group.\n"
+                "Usage: <code>/channeladd @name</code>, <code>/channeladd https://t.me/name</code> "
+                "or <code>/channeladd -1001234567890</code>")
+    if parsed.kind == "invite":
+        return ("❌ That is a private invite link. Let the Userbot join with "
+                "<code>/userbotjoin &lt;invite link&gt;</code> first, then add the channel by its ID.")
+    is_numeric = parsed.kind == "id"
+    numeric_id = parsed.value if is_numeric else 0
+    username = str(numeric_id) if is_numeric else parsed.value
+
     display_name = f"@{username}" if not is_numeric else f"ID {numeric_id}"
     
     try:
@@ -291,22 +286,26 @@ async def _add_channel_bridge(target: str, creator_tg_id: int | None = None, cre
         # 3. Create DC Broadcast Group
         dc_chat_id = await asyncio.to_thread(_bot_module.dc_bot_instance.rpc.create_broadcast, _bot_module.dc_accid, channel_title)
         
-        # Avatar copying
+        # Avatar copying. The file goes to the bot's temp dir (TMPDIR, data/tmp): the working
+        # directory is read-only since 2.40.0. It is removed afterwards, also on an error.
+        avatar_path = None
         try:
+            if avatar_file or _bot_module.userbot_client:
+                tmp_fd, avatar_path = tempfile.mkstemp(suffix=".jpg")
+                os.close(tmp_fd)
             if avatar_file:
-                avatar_path = f"tmp_avatar_{tg_channel_id}.jpg"
                 await avatar_file.download_to_drive(custom_path=avatar_path)
                 await asyncio.to_thread(_bot_module.dc_bot_instance.rpc.set_chat_profile_image, _bot_module.dc_accid, dc_chat_id, avatar_path)
-                try: os.unlink(avatar_path)
-                except: pass
             elif _bot_module.userbot_client:
-                photo = await asyncio.wait_for(_bot_module.userbot_client.download_profile_photo(tg_channel_id), timeout=30.0)
+                photo = await asyncio.wait_for(_bot_module.userbot_client.download_profile_photo(tg_channel_id, file=avatar_path), timeout=30.0)
                 if photo:
                     await asyncio.to_thread(_bot_module.dc_bot_instance.rpc.set_chat_profile_image, _bot_module.dc_accid, dc_chat_id, photo)
-                    try: os.unlink(photo)
-                    except: pass
         except Exception as e:
             logger.warning(f"Could not copy avatar for {channel_title}: {e}")
+        finally:
+            if avatar_path:
+                try: os.unlink(avatar_path)
+                except OSError: pass
 
         # 4. Generate Invite Link
         invite_link = await asyncio.to_thread(_bot_module.dc_bot_instance.rpc.get_chat_securejoin_qr_code, _bot_module.dc_accid, dc_chat_id)
@@ -370,13 +369,15 @@ async def _send_bot_message(target: str, message_text: str) -> str:
         return "Usage: <code>/botsend @bot_name &lt;message&gt;</code> or <code>/botsend &lt;channel_id&gt; &lt;message&gt;</code>"
 
     # Support channel DB ID (e.g. channel #5)
-    try:
-        ch_id = int(target_clean)
-        ch = database.get_channel_by_id(ch_id)
+    parsed = parse_tg_target(target_clean)
+    if parsed is None or parsed.kind == "invite":
+        return "Usage: <code>/botsend @bot_name &lt;message&gt;</code> or <code>/botsend &lt;channel_id&gt; &lt;message&gt;</code>"
+    if parsed.kind == "id":
+        ch = database.get_channel_by_id(parsed.value)
         if ch:
             target_clean = ch.get('tg_channel_username') or str(ch.get('tg_channel_id'))
-    except ValueError:
-        pass
+    else:
+        target_clean = f"@{parsed.value}"
 
     try:
         entity = await asyncio.wait_for(_bot_module.userbot_client.get_entity(target_clean), timeout=15.0)

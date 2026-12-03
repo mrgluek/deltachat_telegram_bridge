@@ -47,7 +47,7 @@ except ImportError:
     ImportChatInviteRequest = None
     CheckChatInviteRequest = None
 
-from formatting import get_dc_help_text, to_dc_markdown
+from formatting import get_dc_help_text, to_dc_markdown, parse_tg_target
 from security import _reload_filter_cache
 import security
 import group_watch
@@ -60,7 +60,7 @@ from userbot import sync_userbot_channels, run_channel_catchup, _channel_workers
 
 logger = logging.getLogger("tg_dc_bridge")
 
-VERSION = "2.40.1"
+VERSION = "2.40.2"
 # Attachments over 64 KB are only downloaded for bridged groups (see dc_events)
 DOWNLOAD_LIMIT = 65536
 dc_cli = BotCli("tgbridge")
@@ -855,10 +855,10 @@ def bridge_command(bot, accid, event):
             return
 
     try:
-        payload = event.payload.strip()
-        if not payload:
+        parsed = parse_tg_target(event.payload)
+        if parsed is None or parsed.kind != "id":
             raise ValueError()
-        tg_chat_id = int(payload)
+        tg_chat_id = parsed.value
     except ValueError:
         _dc_reply_with_stats(bot, accid, chat_id, MsgData(text="❌ You must provide the Telegram chat ID. Example: /bridge -123456789"))
         return
@@ -1192,10 +1192,15 @@ def dc_userbotjoin_command(bot, accid, event):
         return
 
     link = parts[1].strip()
+    parsed = parse_tg_target(link)
+    if parsed is None:
+        _dc_reply_with_stats(bot, accid, msg.chat_id, MsgData(
+            text="❌ Could not read that as a Telegram link or username.\n"
+                 "Usage: /userbotjoin <invite link or @username>"
+        ))
+        return
 
     async def do_join():
-        import re
-
         if not (_bot_module.userbot_client and _bot_module.userbot_client.is_connected()):
             await _dc_send_async(bot, accid, msg.chat_id, MsgData(text="❌ Userbot is not connected."))
             return
@@ -1206,15 +1211,8 @@ def dc_userbotjoin_command(bot, accid, event):
             joined_entity = None
             joined_title = "Unknown"
 
-            # Check if it's a private invite link
-            invite_hash = None
-            m = re.search(r't\.me/\+([a-zA-Z0-9_-]+)', link)
-            if m:
-                invite_hash = m.group(1)
-            else:
-                m = re.search(r't\.me/joinchat/([a-zA-Z0-9_-]+)', link)
-                if m:
-                    invite_hash = m.group(1)
+            # A private invite link (t.me/+HASH or t.me/joinchat/HASH) goes to the invite path
+            invite_hash = parsed.value if parsed.kind == "invite" else None
 
             if invite_hash:
                 if not ImportChatInviteRequest:
@@ -1241,11 +1239,7 @@ def dc_userbotjoin_command(bot, accid, event):
                     else:
                         raise
             else:
-                target = link
-                if not target.startswith('@') and 't.me/' in target:
-                    m = re.search(r't\.me/([a-zA-Z0-9_]+)', target)
-                    if m:
-                        target = f"@{m.group(1)}"
+                target = f"@{parsed.value}" if parsed.kind == "username" else link
 
                 entity = await asyncio.wait_for(_bot_module.userbot_client.get_entity(target), timeout=15.0)
                 is_bot = getattr(entity, 'bot', False)

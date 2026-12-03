@@ -48,7 +48,7 @@ from caching import (
     get_cached_channels_text,
     set_cached_channels_text,
 )
-from formatting import get_tg_help_text
+from formatting import get_tg_help_text, parse_tg_target
 from dc_helpers import _userbot_leave_chat
 from tg_events import _check_invite_permissions, _check_channel_admin, _add_channel_bridge, _send_bot_message
 from userbot import run_channel_catchup, sync_userbot_channels
@@ -705,22 +705,22 @@ async def tg_userbotjoin_command(update: Update, context: ContextTypes.DEFAULT_T
         return
 
     link = context.args[0].strip()
+    parsed = parse_tg_target(link)
+    if parsed is None:
+        await update.effective_message.reply_text(
+            "❌ Could not read that as a Telegram link or username.\n"
+            "Usage: <code>/userbotjoin &lt;invite_link_or_username&gt;</code>",
+            parse_mode='HTML'
+        )
+        return
     status_msg = await update.effective_message.reply_text(f"⏳ Attempting to join via Userbot: <code>{html.escape(link)}</code>...", parse_mode='HTML')
 
     try:
         joined_entity = None
         joined_title = "Unknown"
 
-        # Check if it's a private invite link (t.me/+HASH or t.me/joinchat/HASH)
-        import re
-        invite_hash = None
-        m = re.search(r't\.me/\+([a-zA-Z0-9_-]+)', link)
-        if m:
-            invite_hash = m.group(1)
-        else:
-            m = re.search(r't\.me/joinchat/([a-zA-Z0-9_-]+)', link)
-            if m:
-                invite_hash = m.group(1)
+        # A private invite link (t.me/+HASH or t.me/joinchat/HASH) goes to the invite path
+        invite_hash = parsed.value if parsed.kind == "invite" else None
 
         if invite_hash:
             # Private invite link — use ImportChatInviteRequest
@@ -762,12 +762,7 @@ async def tg_userbotjoin_command(update: Update, context: ContextTypes.DEFAULT_T
                     raise
         else:
             # Public link or @username — use get_entity + JoinChannelRequest
-            target = link
-            if not target.startswith('@') and 't.me/' in target:
-                # Extract username from t.me/username
-                m = re.search(r't\.me/([a-zA-Z0-9_]+)', target)
-                if m:
-                    target = f"@{m.group(1)}"
+            target = f"@{parsed.value}" if parsed.kind == "username" else link
 
             entity = await asyncio.wait_for(_bot_module.userbot_client.get_entity(target), timeout=15.0)
             is_bot = getattr(entity, 'bot', False)

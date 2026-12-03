@@ -5,6 +5,7 @@ import sqlite3
 import urllib.request
 import json
 import ssl
+import tempfile
 from deltachat2 import Rpc, IOTransport
 from appdirs import user_config_dir
 
@@ -124,7 +125,7 @@ def main():
                         dc_chat_id = rpc.create_broadcast(accid, title)
                         
                         # Try to download and set avatar
-                        avatar_path = f"tmp_restore_{tg_id}.jpg"
+                        avatar_path = os.path.join(tempfile.gettempdir(), f"tmp_restore_{tg_id}.jpg")
                         if download_telegram_chat_avatar(token, chat_ref, avatar_path):
                             rpc.set_chat_profile_image(accid, dc_chat_id, avatar_path)
                             print("  Avatar successfully downloaded and applied.")
@@ -159,7 +160,7 @@ def main():
                         dc_chat_id = rpc.create_group_chat(accid, title, True)
                         
                         # Try to download and set avatar
-                        avatar_path = f"tmp_restore_{tg_chat_id}.jpg"
+                        avatar_path = os.path.join(tempfile.gettempdir(), f"tmp_restore_{tg_chat_id}.jpg")
                         if download_telegram_chat_avatar(token, tg_chat_id, avatar_path):
                             rpc.set_chat_profile_image(accid, dc_chat_id, avatar_path)
                             print("  Avatar successfully downloaded and applied.")

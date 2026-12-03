@@ -17,7 +17,7 @@ import os
 import re
 import tempfile
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import NamedTuple, Optional
 
 import database
 
@@ -1644,13 +1644,80 @@ def get_tg_help_text(name: str, user_id: int) -> str:
     return "\n".join(lines)
 
 
+_DC_ENTITIES = {"&lt;": "<", "&gt;": ">", "&amp;": "&", "&quot;": '"', "&#x27;": "'", "&#39;": "'"}
+_DC_ENTITY_RE = re.compile(r"&(?:lt|gt|amp|quot|#x27|#39);")
+
+
 def to_dc_markdown(text: str) -> str:
-    """Convert limited HTML tags (b, i, code) to Markdown for Delta Chat."""
+    """Convert limited HTML tags (b, i, code) to Markdown for Delta Chat.
+
+    The reply text is built as HTML (user and Telegram text goes through html.escape) and read by a
+    person in Delta Chat, which shows no HTML, so the entities the escape produces are turned back
+    into plain characters. Order matters: the tags are replaced first, and the entities after, in
+    one pass over the string. So an escaped "&lt;b&gt;" arrives as the literal text "<b>" and never
+    becomes bold, and "&amp;lt;" arrives as "&lt;" (a second decoding step would turn it into "<").
+    Only these six entities are touched: a bare "&copy" in a link is left alone.
+    """
     if not text:
         return ""
     # Note: Using * for italic as requested by user
-    return (text.replace("<b>", "**").replace("</b>", "**")
+    text = (text.replace("<b>", "**").replace("</b>", "**")
             .replace("<i>", "*").replace("</i>", "*")
-            .replace("<code>", "`").replace("</code>", "`")
-            .replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&"))
+            .replace("<code>", "`").replace("</code>", "`"))
+    return _DC_ENTITY_RE.sub(lambda m: _DC_ENTITIES[m.group(0)], text)
 
+
+# --- Telegram channel / chat references typed into a command --------------------------------------
+
+class TgTarget(NamedTuple):
+    """A parsed reference: kind "id" (value is an int), "username" (value without "@") or
+    "invite" (value is the invite hash, from t.me/+HASH or t.me/joinchat/HASH)."""
+    kind: str
+    value: object
+
+
+_TG_URL_RE = re.compile(r"^(?:https?://)?(?:www\.)?(?:t|telegram)\.me(?:/(.*))?$", re.IGNORECASE)
+_TG_USERNAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{1,30}[A-Za-z0-9]$")   # 3-32 characters (short ones exist: @gif, @bing, 4-character Fragment names)
+_TG_NUMERIC_RE = re.compile(r"^[+-]?[0-9]+$")
+_TG_INVITE_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
+def parse_tg_target(raw) -> Optional[TgTarget]:
+    """The one parser for a channel, group or bot reference in a command.
+
+    Accepts @name, name, t.me/name (also http(s)://, www., telegram.me, a trailing slash, ?query,
+    #fragment, the t.me/s/name web preview and a t.me/name/123 post link), numeric IDs, and invite
+    links. Returns None for anything else (empty, only blanks, a bare t.me/, an invalid username).
+    The caller must never look up an empty or invalid name.
+    """
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text or any(c.isspace() for c in text):
+        return None
+
+    m = _TG_URL_RE.match(text)
+    if m:
+        path = re.split(r"[?#]", m.group(1) or "", maxsplit=1)[0]
+        parts = [p for p in path.split("/") if p]
+        if not parts:
+            return None
+        if parts[0].lower() == "joinchat":
+            h = parts[1] if len(parts) > 1 else ""
+            return TgTarget("invite", h) if _TG_INVITE_RE.match(h) else None
+        if parts[0].startswith("+"):
+            h = parts[0][1:]
+            return TgTarget("invite", h) if _TG_INVITE_RE.match(h) else None
+        if parts[0].lower() == "s":
+            parts = parts[1:]
+            if not parts:
+                return None
+        name = parts[0]
+    else:
+        name = text[1:] if text.startswith("@") else text
+
+    if _TG_NUMERIC_RE.match(name):
+        return TgTarget("id", int(name))
+    if _TG_USERNAME_RE.match(name):
+        return TgTarget("username", name)
+    return None
