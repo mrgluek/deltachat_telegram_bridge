@@ -2,8 +2,10 @@
 
 A Delta Chat message that is nothing but `t.me/addstickers/<name>` makes the bridge fetch the whole
 set through the userbot, download every sticker and send back one .xdc named after the set title.
-The app shows the stickers as a numbered grid: a tap zooms, a long tap sends the sticker to a chat
-(`webxdc.sendToChat`).
+The app shows the stickers as a numbered grid: a tap zooms, a long tap asks the bot to send the sticker
+(2.42.0: a webxdc status update; the bot answers with the file as a real Sticker message, which a webxdc
+cannot send itself). If the bot does not answer in ACK_TIMEOUT_MS the app falls back to
+`webxdc.sendToChat`, which sends the file as an ordinary picture the user sends themselves.
 
 What runs how often (the load gate; production is a handful of users, a pack is up to 120 stickers):
   - per request: one regex, one per-contact rate-limit check (3 per 10 minutes; owner and sub-admins
@@ -18,6 +20,13 @@ What runs how often (the load gate; production is a handful of users, a pack is 
   - the cache is a directory per set (cache/stickers/<name>/<hash>/), swept when a job starts: entries
     unused for CACHE_TTL are deleted, and the total is capped at CACHE_MAX_BYTES.
 
+Taps (2.42.0), what runs how often: one status update per tap in, one Sticker message and one ack out. Per
+  update: one RPC to read it, then (only for a sticker request) one to read the app message, one zip read
+  and one send, all in worker threads. No loop over items, nothing stored per request but a bounded LRU
+  of request ids (REQUEST_LRU). Bounds: TAP_EVENTS_PER_MIN updates examined, TAP_PER_CHAT stickers per
+  chat per minute, TAP_GLOBAL all chats. Delta Chat does not tell the bot who sent a status update, so
+  there is no per-sender limit: the per-chat one is the one that bounds a group.
+
 Animated (.tgs) and video (.webm) stickers are not rendered (that would need a Lottie player in
 every pack); they are included as the static preview Telegram stores for them, and the user is told.
 """
@@ -28,6 +37,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import shutil
 import tempfile
 import threading
@@ -51,8 +61,8 @@ PER_USER_REQUESTS = 3              # per contact ...
 PER_USER_WINDOW = 600              # ... in this many seconds
 MAX_BUILDS_PER_HOUR = 20           # cache-miss builds strangers share (the owner and sub-admins are exempt)
 SET_VERIFY_TTL = 600               # a cached pack is revalidated with Telegram at most this often
-APP_FORMAT = 2                     # bump when the generated app changes; a cache entry of another format is a miss
-                                   # (1 = 2.41.0, no webxdc.js; 2 = 2.41.1)
+APP_FORMAT = 3                     # bump when the generated app changes; a cache entry of another format is a miss
+                                   # (1 = 2.41.0, no webxdc.js; 2 = 2.41.1; 3 = 2.42.0, pack.json and the bot-sent sticker)
 CACHE_TTL = 3 * 86400              # an unused cache entry is deleted after this (the minimum promised is 24 h)
 CACHE_MAX_BYTES = 300 * 1024 * 1024
 STICKER_MAX_BYTES = 1024 * 1024    # a single downloaded sticker (Telegram's own limit is 512 KB)
@@ -69,6 +79,17 @@ JOB_TIMEOUT = 1200.0
 ICON_SIZE = 128
 SHRINK_DIM = 256                   # when the package is too big the stickers are re-encoded to this size
 XDC_OVERHEAD = 128 * 1024          # html, js, css, icon, manifest
+# The long tap asks the bot (a status update goes app -> relay -> bot, the Sticker message and the ack go back).
+# Chatmail delivery is normally 1-5 s per hop; 20 s covers two slow hops plus the bot's send slot, while a user who
+# taps and sees "Sending..." is not left waiting for a bot that is not in the chat for more than a few breaths.
+# A fallback that fires too early only offers the user the picture draft as well (nothing is sent until they send it).
+ACK_TIMEOUT_MS = 20000
+TAP_PER_CHAT = 8                   # stickers the bot sends into one chat per TAP_WINDOW (any member can tap)
+TAP_WINDOW = 60
+TAP_GLOBAL = 40                    # ... over all chats
+TAP_EVENTS_PER_MIN = 120           # status updates of any app examined per minute, before any RPC
+REQUEST_LRU = 1024                 # request ids remembered for idempotence
+REQUEST_ID_RE = re.compile(r'[A-Za-z0-9_-]{8,40}')
 
 STICKER_LINK_RE = re.compile(r'(?:https?://)?(?:www\.)?(?:t|telegram)\.me/addstickers/([A-Za-z0-9_]{1,64})/?', re.IGNORECASE | re.ASCII)
 
@@ -182,22 +203,40 @@ main{display:grid;grid-template-columns:repeat(auto-fill,minmax(84px,1fr));gap:8
 
 _APP_JS = """(function(){
 var L=(navigator.language||'en').toLowerCase().indexOf('ru')===0?'ru':'en';
-var T={ru:{h:'Стикерпак',hint:'Тапните по иконке чтобы увеличить предпросмотр. Долгий тап, чтобы отправить в чат.',sent:'Отправляю…',nosend:'Это приложение не умеет отправлять в чат',fail:'Не удалось отправить',close:'Нажмите, чтобы закрыть'},
-en:{h:'Sticker pack',hint:'Tap an icon to enlarge the preview. Long tap to send it to a chat.',sent:'Sending…',nosend:'This app cannot send to a chat',fail:'Could not send',close:'Tap to close'}}[L];
+var T={ru:{h:'Стикерпак',hint:'Тапните по иконке чтобы увеличить предпросмотр. Долгий тап, чтобы отправить в чат.',sent:'Отправляю…',done:'Отправлено',nosend:'Это приложение не умеет отправлять в чат',fail:'Не удалось отправить',nobot:'Бот не ответил. Отправьте картинкой.',boterr:'Бот не смог отправить. Отправьте картинкой.',close:'Нажмите, чтобы закрыть'},
+en:{h:'Sticker pack',hint:'Tap an icon to enlarge the preview. Long tap to send it to a chat.',sent:'Sending…',done:'Sent',nosend:'This app cannot send to a chat',fail:'Could not send',nobot:'The bot did not answer. Send it as a picture.',boterr:'The bot could not send it. Send it as a picture.',close:'Tap to close'}}[L];
+var ACK_MS=@@ACK_MS@@,pend={};
 var P=window.PACK,$=function(i){return document.getElementById(i)};
 $('h').textContent=T.h;$('sub').textContent=P.title;$('hint').textContent=T.hint;document.title=P.title;
 var grid=$('grid'),zoom=$('zoom'),big=$('big'),toast=$('toast'),tt=null;
-function say(s){toast.textContent=s;toast.hidden=false;clearTimeout(tt);tt=setTimeout(function(){toast.hidden=true},2200)}
-function send(s){
+function say(s,ms){toast.textContent=s;toast.hidden=false;clearTimeout(tt);tt=setTimeout(function(){toast.hidden=true},ms||2200)}
+function viaChat(s,quiet){
  if(!window.webxdc||!window.webxdc.sendToChat){say(T.nosend);return}
- say(T.sent);
+ if(!quiet)say(T.sent);
  fetch(s.f).then(function(r){return r.blob()}).then(function(b){return new Promise(function(ok,no){var fr=new FileReader();fr.onload=function(){ok(String(fr.result).split(',')[1])};fr.onerror=no;fr.readAsDataURL(b)})})
  .then(function(b64){return window.webxdc.sendToChat({file:{name:'sticker.'+s.x,base64:b64}})}).catch(function(){say(T.fail)});
 }
-function press(el,s,onTap){
+function rid(){var a='';while(a.length<16)a+=Math.random().toString(36).slice(2);return a.slice(0,16)}
+function done(id){var q=pend[id];if(!q)return null;clearTimeout(q.t);delete pend[id];return q}
+function send(s,i){
+ var w=window.webxdc;
+ if(!w||!w.sendUpdate||!w.setUpdateListener){viaChat(s);return}
+ var id=rid();
+ pend[id]={s:s,t:setTimeout(function(){var q=done(id);if(q){say(T.nobot,5000);viaChat(q.s,true)}},ACK_MS)};
+ say(T.sent,ACK_MS+1000);
+ try{w.sendUpdate({payload:{k:'sticker',id:id,i:i,n:String(w.selfName||'').slice(0,64)}},'')}catch(e){done(id);viaChat(s)}
+}
+if(window.webxdc&&window.webxdc.setUpdateListener){
+ window.webxdc.setUpdateListener(function(u){
+  var p=u&&u.payload;if(!p||typeof p.id!=='string')return;
+  if(p.k==='ack'){if(done(p.id))say(T.done)}
+  else if(p.k==='err'){var q=done(p.id);if(q){say(T.boterr,5000);viaChat(q.s,true)}}
+ },0);
+}
+function press(el,s,i,onTap){
  var timer=null,long=false,x=0,y=0;
  function stop(){clearTimeout(timer);timer=null}
- el.addEventListener('pointerdown',function(e){long=false;x=e.clientX;y=e.clientY;stop();timer=setTimeout(function(){long=true;timer=null;el.classList.add('on');send(s)},450)});
+ el.addEventListener('pointerdown',function(e){long=false;x=e.clientX;y=e.clientY;stop();timer=setTimeout(function(){long=true;timer=null;el.classList.add('on');send(s,i)},450)});
  el.addEventListener('pointermove',function(e){if(timer&&(Math.abs(e.clientX-x)>10||Math.abs(e.clientY-y)>10))stop()});
  ['pointerup','pointercancel','pointerleave'].forEach(function(n){el.addEventListener(n,function(){stop();setTimeout(function(){el.classList.remove('on')},250)})});
  el.addEventListener('contextmenu',function(e){e.preventDefault()});
@@ -208,7 +247,7 @@ P.items.forEach(function(s,i){
  var im=document.createElement('img');im.loading='lazy';im.decoding='async';im.src=s.f;im.alt=s.e||'';im.draggable=false;
  var n=document.createElement('b');n.textContent=String(i+1);
  c.appendChild(im);c.appendChild(n);grid.appendChild(c);
- press(c,s,function(){big.src=s.f;$('zn').textContent='#'+(i+1)+'  ·  '+T.close;zoom.hidden=false;zoom.onclick=function(){zoom.hidden=true}});
+ press(c,s,i,function(){big.src=s.f;$('zn').textContent='#'+(i+1)+'  ·  '+T.close;zoom.hidden=false;zoom.onclick=function(){zoom.hidden=true}});
 });
 })();
 """
@@ -278,7 +317,7 @@ def _icon(item: _Item) -> Optional[bytes]:
         return None
 
 
-def _write_xdc(path: str, title: str, items: List[_Item], icon_src: Optional[_Item] = None) -> int:
+def _write_xdc(path: str, title: str, items: List[_Item], icon_src: Optional[_Item] = None, ident: Optional[dict] = None) -> int:
     from formatting import _clean_toml_string
     entries = [{"f": f"s/{i + 1}.{it.ext}", "x": it.ext, "e": it.emoji} for i, it in enumerate(items)]
     icon = (_icon(icon_src) if icon_src else None) or (_icon(items[0]) if items else None)   # the set's own thumbnail, else the first sticker
@@ -288,7 +327,9 @@ def _write_xdc(path: str, title: str, items: List[_Item], icon_src: Optional[_It
         bridged_at = time.strftime("%Y-%m-%d %H:%M GMT", time.gmtime())
         zf.writestr("index.html", _INDEX_HTML.replace("@@BRIDGED_AT@@", bridged_at))
         zf.writestr("style.css", _STYLE_CSS)
-        zf.writestr("app.js", _APP_JS)
+        zf.writestr("app.js", _APP_JS.replace("@@ACK_MS@@", str(int(ACK_TIMEOUT_MS))))
+        if ident:      # which cache entry this app came from: the bot reads it back when a sticker is asked for
+            zf.writestr("pack.json", json.dumps(ident))
         zf.writestr("data.js", _data_js(title, entries))
         zf.writestr("manifest.toml", manifest)
         if icon:
@@ -298,7 +339,7 @@ def _write_xdc(path: str, title: str, items: List[_Item], icon_src: Optional[_It
     return os.path.getsize(path)
 
 
-def _build_package(path: str, title: str, items: List[_Item], limit: int, icon_src: Optional[_Item] = None) -> tuple:
+def _build_package(path: str, title: str, items: List[_Item], limit: int, icon_src: Optional[_Item] = None, ident: Optional[dict] = None) -> tuple:
     """Write the .xdc. Returns (kept item count, notes). Over the limit the stickers are re-encoded
     smaller first, then the last ones are dropped."""
     notes = []
@@ -314,12 +355,12 @@ def _build_package(path: str, title: str, items: List[_Item], limit: int, icon_s
         if kept < len(items):
             notes.append(("dropped", len(items) - kept))
             items = items[:kept]
-    size = _write_xdc(path, title, items, icon_src)
+    size = _write_xdc(path, title, items, icon_src, ident)
     while size > limit and len(items) > 1:       # the estimate above ignores zip headers: trim once more
         drop = max(1, len(items) // 20)
         items = items[:-drop]
         notes = [n for n in notes if n[0] != "dropped"] + [("dropped", -1)]
-        size = _write_xdc(path, title, items, icon_src)
+        size = _write_xdc(path, title, items, icon_src, ident)
     if size > limit:
         raise StickerPackError(f"The sticker app is {size // 1024 // 1024} MB, over the {limit // 1024 // 1024} MB attachment limit.")
     return len(items), notes
@@ -336,6 +377,7 @@ class PackResult:
     hash: int = 0
     notes: list = field(default_factory=list)   # [("shrunk", 256), ("dropped", n), ("previews", n), ("failed", n), ("truncated", n)]
     from_cache: bool = False
+    build: str = ""                # random id of this build, also inside the app (pack.json)
 
 
 _verified = {}   # set key -> monotonic time of the last check against Telegram
@@ -357,7 +399,7 @@ def _read_cache(root: str, key: str) -> Optional[PackResult]:
         if os.path.islink(path) or not os.path.realpath(path).startswith(real_root + os.sep) or not os.path.isfile(path):
             return None
         return PackResult(path=path, title=meta["title"], name=meta["name"], count=int(meta["count"]), total=int(meta["total"]),
-                          hash=int(meta["hash"]), notes=[tuple(n) for n in meta.get("notes", [])], from_cache=True)
+                          hash=int(meta["hash"]), notes=[tuple(n) for n in meta.get("notes", [])], from_cache=True, build=str(meta.get("build", "")))
     except (OSError, ValueError, KeyError, TypeError):
         return None
 
@@ -411,7 +453,7 @@ def _store(root: str, key: str, res: PackResult, built_path: str, meta_hash: Opt
     dest = os.path.join(dest_dir, fname)
     os.replace(built_path, dest)
     meta = {"hash": res.hash if meta_hash is None else meta_hash, "title": res.title, "name": res.name, "count": res.count, "total": res.total,
-            "notes": res.notes, "dir": hdir, "file": fname, "app_format": APP_FORMAT}
+            "notes": res.notes, "dir": hdir, "file": fname, "app_format": APP_FORMAT, "build": res.build}
     tmp = os.path.join(_entry_dir(root, key), "meta.json.tmp")
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(meta, f)
@@ -595,6 +637,7 @@ async def _run_job(client, name: str, root: str, job: Job, privileged: bool, max
                 raise
             emojis = [_emoji_of(d) for d in docs]
             out = os.path.join(work, "pack.xdc")
+            build = secrets.token_hex(8)      # tells this build from a later one of the same set (the stickers may have moved)
 
             def work_thread():
                 items, failed = [], 0
@@ -607,7 +650,7 @@ async def _run_job(client, name: str, root: str, job: Job, privileged: bool, max
                     items.append(it)
                 if not items:
                     raise StickerPackError("None of the stickers could be downloaded.")
-                kept, more = _build_package(out, title, items, max_bytes, thumb_item)
+                kept, more = _build_package(out, title, items, max_bytes, thumb_item, {"name": key, "build": build})
                 return kept, more, failed
 
             kept, more, failed = await asyncio.to_thread(work_thread)
@@ -618,7 +661,7 @@ async def _run_job(client, name: str, root: str, job: Job, privileged: bool, max
             if failed:
                 notes.append(("failed", failed))
             result = PackResult(path=out, title=title, name=name, count=kept, total=int(getattr(sset, "count", len(docs)) or len(docs)),
-                                hash=set_hash, notes=notes)
+                                hash=set_hash, notes=notes, build=build)
             # A pack with missing stickers is stored with hash 0: Telegram never answers "not modified" for it,
             # so the next request after SET_VERIFY_TTL builds it again instead of keeping the hole for days.
             complete = not failed
@@ -690,3 +733,115 @@ def describe_notes(res: PackResult) -> List[str]:
         elif kind == "truncated":
             lines.append(f"The set has {n} more stickers than the {MAX_STICKERS} the app holds.")
     return lines
+
+
+# ---- a sticker asked for from the app (2.42.0) ------------------------------------------------------
+# Delta Chat gives the bot the update but not who sent it, so the limits are per chat and global.
+_tap_lock = threading.Lock()
+_tap_chats = {}                          # chat id -> deque of monotonic times
+_tap_all = collections.deque()
+_tap_events = collections.deque()
+_requests = collections.OrderedDict()    # (app message id, request id) -> True, at most REQUEST_LRU
+
+
+def _within(times: collections.deque, now: float, limit: int, window: float) -> bool:
+    while times and now - times[0] >= window:
+        times.popleft()
+    if len(times) >= limit:
+        return False
+    times.append(now)
+    return True
+
+
+def allow_tap_event() -> bool:
+    """Gate before any RPC: status updates of every app in the account are examined at most this often."""
+    with _tap_lock:
+        return _within(_tap_events, time.monotonic(), TAP_EVENTS_PER_MIN, 60)
+
+
+def allow_tap(chat_id) -> bool:
+    now = time.monotonic()
+    with _tap_lock:
+        for cid, times in list(_tap_chats.items()):
+            while times and now - times[0] >= TAP_WINDOW:
+                times.popleft()
+            if not times:
+                del _tap_chats[cid]
+        times = _tap_chats.setdefault(chat_id, collections.deque())
+        if len(times) >= TAP_PER_CHAT or not _within(_tap_all, now, TAP_GLOBAL, TAP_WINDOW):
+            return False
+        times.append(now)
+        return True
+
+
+def first_request(msg_id, rid: str) -> bool:
+    """True the first time a request id is seen for an app message (a status update can arrive twice)."""
+    key = (msg_id, rid)
+    with _tap_lock:
+        if key in _requests:
+            return False
+        _requests[key] = True
+        while len(_requests) > REQUEST_LRU:
+            _requests.popitem(last=False)
+        return True
+
+
+TAP_NAME_LIMIT = 64
+
+
+def parse_tap(payload) -> Optional[tuple]:
+    """(request id, index, sender name) of a sticker request payload {k:'sticker', id, i, n}, else None. The name is
+    the display name the tapper's own client reports (Delta Chat does not tell the bot who sent an update, so it is
+    a claim, not proof); it is cleaned like any foreign text and may be empty. Nothing else in the payload is read:
+    the pack is never named by the sender."""
+    if not isinstance(payload, dict) or payload.get("k") != "sticker":
+        return None
+    rid, i = payload.get("id"), payload.get("i")
+    if not isinstance(rid, str) or not REQUEST_ID_RE.fullmatch(rid):
+        return None
+    if isinstance(i, bool) or not isinstance(i, int) or not 0 <= i < MAX_STICKERS:
+        return None
+    n = payload.get("n")
+    return rid, i, clean_title(n, "", TAP_NAME_LIMIT) if isinstance(n, str) else ""
+
+
+def read_pack_identity(app_path: str) -> Optional[tuple]:
+    """(cache key, build id) from the pack.json of a sticker app the bot sent, or None (not a sticker app,
+    an older one, unreadable). Run in a worker thread."""
+    try:
+        with zipfile.ZipFile(app_path) as zf:
+            info = zf.getinfo("pack.json")
+            if info.file_size > 4096:
+                return None
+            d = json.loads(zf.read(info))
+        name, build = d.get("name"), d.get("build")
+        if isinstance(name, str) and isinstance(build, str) and re.fullmatch(r"[a-z0-9_]{1,64}", name) and re.fullmatch(r"[0-9a-f]{16}", build):
+            return name, build
+    except (OSError, KeyError, ValueError, TypeError, zipfile.BadZipFile):
+        pass
+    return None
+
+
+def extract_sticker(root: str, key: str, build: str, index: int, dest_dir: str) -> str:
+    """Write sticker `index` (0-based) of the cached pack `key` to dest_dir and return the path. The pack must be in
+    the cache and be the same build the app came from, else StickerPackError (the app then falls back to
+    sendToChat). Run in a worker thread."""
+    res = _read_cache(root, key)
+    if res is None or not res.build or res.build != build:
+        raise StickerPackError("gone")
+    pat = re.compile(rf"s/{index + 1}\.([a-z0-9]{{2,5}})")
+    try:
+        with zipfile.ZipFile(res.path) as zf:
+            for info in zf.infolist():
+                m = pat.fullmatch(info.filename)
+                if m:
+                    if info.file_size > STICKER_MAX_BYTES:
+                        raise StickerPackError("big")
+                    out = os.path.join(dest_dir, "sticker." + m.group(1))
+                    with open(out, "wb") as f:
+                        f.write(zf.read(info))
+                    _touch(res)
+                    return out
+    except (OSError, zipfile.BadZipFile):
+        raise StickerPackError("gone")
+    raise StickerPackError("index")
