@@ -34,6 +34,8 @@ import threading
 import time
 import unicodedata
 import zipfile
+
+import imaging
 from dataclasses import dataclass, field
 from typing import List, Optional
 from weakref import WeakKeyDictionary
@@ -42,7 +44,7 @@ logger = logging.getLogger("tg_dc_bridge")
 
 # ---- limits ---------------------------------------------------------------------------------------
 MAX_STICKERS = 200                 # Telegram sets hold 120 (static) or 200 (custom emoji) at most
-DOWNLOAD_CONCURRENCY = 6           # downloads at the same time, all jobs together
+DOWNLOAD_CONCURRENCY = 3           # downloads at the same time, all jobs and all channel relays together (rpc_proxy's semaphore)
 MAX_PARALLEL_JOBS = 2              # packs being built at the same time
 MAX_QUEUED_JOBS = 10               # packs being built or waiting; more are refused
 PER_USER_REQUESTS = 3              # per contact ...
@@ -52,14 +54,21 @@ SET_VERIFY_TTL = 600               # a cached pack is revalidated with Telegram 
 CACHE_TTL = 3 * 86400              # an unused cache entry is deleted after this (the minimum promised is 24 h)
 CACHE_MAX_BYTES = 300 * 1024 * 1024
 STICKER_MAX_BYTES = 1024 * 1024    # a single downloaded sticker (Telegram's own limit is 512 KB)
-DOWNLOAD_TIMEOUT = 30.0
-SET_TIMEOUT = 20.0
+# Longer than the userbot's flood_sleep_threshold (60 s): Telethon sleeps through a FloodWait up to that
+# long inside the call, and a shorter timeout would cancel it and start the next sticker into the same wait.
+DOWNLOAD_TIMEOUT = 90.0
+SET_TIMEOUT = 75.0
+MAX_TIMEOUTS = 4                   # a job that sees this many timeouts gives up: Telegram is not answering
+MAX_SIDE = 2048                    # longest side of a sticker image accepted
+MAX_LOOKUPS_PER_HOUR = 60          # GetStickerSet calls strangers share (not counting cache hits)
+NEGATIVE_TTL = 600                 # a set that does not exist is not asked for again for this long
+MAX_WAITERS = 5                    # requests that may wait on one job (each one sends status messages)
 JOB_TIMEOUT = 1200.0
 ICON_SIZE = 128
 SHRINK_DIM = 256                   # when the package is too big the stickers are re-encoded to this size
 XDC_OVERHEAD = 128 * 1024          # html, js, css, icon, manifest
 
-STICKER_LINK_RE = re.compile(r'(?:https?://)?(?:www\.)?(?:t|telegram)\.me/addstickers/([A-Za-z0-9_]{1,64})/?', re.IGNORECASE)
+STICKER_LINK_RE = re.compile(r'(?:https?://)?(?:www\.)?(?:t|telegram)\.me/addstickers/([A-Za-z0-9_]{1,64})/?', re.IGNORECASE | re.ASCII)
 
 
 class StickerPackError(Exception):
@@ -93,6 +102,21 @@ def allow_user_request(contact_id) -> bool:
         if len(times) >= PER_USER_REQUESTS:
             return False
         times.append(now)
+        return True
+
+
+_lookups = collections.deque()
+_missing = {}   # set key -> monotonic time it was found not to exist
+
+
+def _allow_lookup() -> bool:
+    now = time.monotonic()
+    with _builds_lock:
+        while _lookups and now - _lookups[0] >= 3600:
+            _lookups.popleft()
+        if len(_lookups) >= MAX_LOOKUPS_PER_HOUR:
+            return False
+        _lookups.append(now)
         return True
 
 
@@ -206,6 +230,9 @@ def _normalise(data: bytes) -> Optional[_Item]:
     try:
         from PIL import Image
         with Image.open(io.BytesIO(data)) as im:
+            imaging.check_pixels(im)
+            if max(im.size) > MAX_SIDE:
+                return None
             fmt = (im.format or "").upper()
             im.load()
             if fmt == "WEBP" and not getattr(im, "is_animated", False):
@@ -237,10 +264,9 @@ def _icon(item: _Item) -> Optional[bytes]:
         from PIL import Image
         with Image.open(io.BytesIO(item.data)) as im:
             im = im.convert("RGBA")
-            side = max(im.size)
-            sq = Image.new("RGBA", (side, side), (0, 0, 0, 0))
-            sq.paste(im, ((side - im.width) // 2, (side - im.height) // 2))
-            sq = sq.resize((ICON_SIZE, ICON_SIZE), Image.Resampling.LANCZOS)
+            im.thumbnail((ICON_SIZE, ICON_SIZE), Image.Resampling.LANCZOS)   # before any canvas: a 1 x 30000 image must stay small
+            sq = Image.new("RGBA", (ICON_SIZE, ICON_SIZE), (0, 0, 0, 0))
+            sq.paste(im, ((ICON_SIZE - im.width) // 2, (ICON_SIZE - im.height) // 2))
             out = io.BytesIO()
             sq.save(out, format="PNG", optimize=True)
             return out.getvalue()
@@ -318,7 +344,9 @@ def _read_cache(root: str, key: str) -> Optional[PackResult]:
         with open(os.path.join(_entry_dir(root, key), "meta.json"), "r", encoding="utf-8") as f:
             meta = json.load(f)
         path = os.path.join(_entry_dir(root, key), str(meta["dir"]), str(meta["file"]))
-        if not os.path.isfile(path):
+        # meta.json is data on disk: the file it names must be a regular file inside the cache
+        real_root = os.path.realpath(root)
+        if os.path.islink(path) or not os.path.realpath(path).startswith(real_root + os.sep) or not os.path.isfile(path):
             return None
         return PackResult(path=path, title=meta["title"], name=meta["name"], count=int(meta["count"]), total=int(meta["total"]),
                           hash=int(meta["hash"]), notes=[tuple(n) for n in meta.get("notes", [])], from_cache=True)
@@ -333,9 +361,17 @@ def _touch(res: PackResult) -> None:
         pass
 
 
+_evict_lock = threading.Lock()
+
+
 def _evict_cache(root: str, keep: Optional[str] = None) -> None:
+    with _evict_lock:      # two jobs sweeping at once would delete under each other's scandir
+        _evict_cache_locked(root, keep)
+
+
+def _evict_cache_locked(root: str, keep: Optional[str] = None) -> None:
     """Delete hash directories unused for CACHE_TTL, then the least recently used ones until the
-    cache fits CACHE_MAX_BYTES. `keep` (a path inside the cache) is never deleted."""
+    cache fits CACHE_MAX_BYTES. `keep` (a hash directory) is never deleted."""
     try:
         dirs = []
         for key in os.scandir(root):
@@ -347,17 +383,18 @@ def _evict_cache(root: str, keep: Optional[str] = None) -> None:
                     dirs.append((h.stat().st_mtime, size, h.path))
     except OSError:
         return
+    keep = os.path.abspath(keep) if keep else None
     now = time.time()
     total = sum(d[1] for d in dirs)
     for mtime, size, path in sorted(dirs):
-        if keep and os.path.abspath(path) == os.path.abspath(keep):
+        if keep and os.path.abspath(path) == keep:
             continue
         if now - mtime > CACHE_TTL or total > CACHE_MAX_BYTES:
             shutil.rmtree(path, ignore_errors=True)
             total -= size
 
 
-def _store(root: str, key: str, res: PackResult, built_path: str) -> PackResult:
+def _store(root: str, key: str, res: PackResult, built_path: str, meta_hash: Optional[int] = None) -> PackResult:
     """Move a freshly built .xdc into its cache slot and write meta.json."""
     hdir = re.sub(r"[^0-9A-Za-z_-]", "_", str(res.hash))
     fname = safe_filename(res.title, key)
@@ -365,7 +402,7 @@ def _store(root: str, key: str, res: PackResult, built_path: str) -> PackResult:
     os.makedirs(dest_dir, exist_ok=True)
     dest = os.path.join(dest_dir, fname)
     os.replace(built_path, dest)
-    meta = {"hash": res.hash, "title": res.title, "name": res.name, "count": res.count, "total": res.total,
+    meta = {"hash": res.hash if meta_hash is None else meta_hash, "title": res.title, "name": res.name, "count": res.count, "total": res.total,
             "notes": res.notes, "dir": hdir, "file": fname}
     tmp = os.path.join(_entry_dir(root, key), "meta.json.tmp")
     with open(tmp, "w", encoding="utf-8") as f:
@@ -382,6 +419,9 @@ class Job:
         self.done = 0
         self.total = 0
         self.task: Optional[asyncio.Task] = None
+        self.privileged = False
+        self.waiters = 0
+        self.timeouts = 0
 
 
 _inflight = {}   # set key -> Job
@@ -392,7 +432,9 @@ def _semaphores():
     loop = asyncio.get_running_loop()
     st = _loop_state.get(loop)
     if st is None:
-        st = (asyncio.Semaphore(MAX_PARALLEL_JOBS), asyncio.Semaphore(DOWNLOAD_CONCURRENCY))
+        import rpc_proxy
+        # the userbot's download semaphore: channel relays and sticker packs share one budget on the one session
+        st = (asyncio.Semaphore(MAX_PARALLEL_JOBS), rpc_proxy._get_download_semaphore())
         _loop_state[loop] = st
     return st
 
@@ -420,22 +462,40 @@ def _is_flood(e: Exception) -> Optional[int]:
     return None
 
 
+def _read_download(path) -> Optional[bytes]:
+    if not path or not os.path.isfile(path) or os.path.getsize(path) > STICKER_MAX_BYTES:
+        return None
+    with open(path, "rb") as f:
+        return f.read()
+
+
+def _unlink(path) -> None:
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
 async def _download_one(client, doc, kind: str, dest: str, sem: asyncio.Semaphore, job: Job):
     """One sticker (or the preview of an animated one). Returns its bytes, or None when it failed."""
+    size = getattr(doc, "size", 0)
+    if kind == "static" and isinstance(size, int) and size > STICKER_MAX_BYTES:
+        job.done += 1
+        return None
     async with sem:
         try:
             kw = {"file": dest}
             if kind != "static":
                 kw["thumb"] = -1
             got = await asyncio.wait_for(client.download_media(doc, **kw), timeout=DOWNLOAD_TIMEOUT)
-            if not got or not os.path.isfile(got):
-                return None
-            if os.path.getsize(got) > STICKER_MAX_BYTES:
-                return None
-            with open(got, "rb") as f:
-                return f.read()
+            return await asyncio.to_thread(_read_download, got)
         except asyncio.CancelledError:
             raise
+        except asyncio.TimeoutError:
+            job.timeouts += 1
+            if job.timeouts >= MAX_TIMEOUTS:
+                raise StickerPackError("Telegram is not answering; try again later.")
+            return None
         except Exception as e:
             wait = _is_flood(e)
             if wait is not None:
@@ -444,10 +504,7 @@ async def _download_one(client, doc, kind: str, dest: str, sem: asyncio.Semaphor
             return None
         finally:
             job.done += 1
-            try:
-                os.unlink(dest)
-            except OSError:
-                pass
+            await asyncio.shield(asyncio.to_thread(_unlink, dest))
 
 
 async def _run_job(client, name: str, root: str, job: Job, privileged: bool, max_bytes: int) -> PackResult:
@@ -457,6 +514,8 @@ async def _run_job(client, name: str, root: str, job: Job, privileged: bool, max
     job_sem, dl_sem = _semaphores()
     async with job_sem:
         cached = await asyncio.to_thread(_read_cache, root, key)
+        if not job.privileged and not _allow_lookup():
+            raise StickerPackError("Too many sticker packs were requested in the last hour; try again later.")
         try:
             res = await asyncio.wait_for(client(GetStickerSetRequest(InputStickerSetShortName(name), cached.hash if cached else 0)), timeout=SET_TIMEOUT)
         except asyncio.TimeoutError:
@@ -466,6 +525,7 @@ async def _run_job(client, name: str, root: str, job: Job, privileged: bool, max
             if wait is not None:
                 raise StickerPackError(f"Telegram asks to wait {wait} s; try again later.")
             if "StickerSetInvalid" in type(e).__name__ or "StickersetInvalid" in type(e).__name__ or isinstance(e, ValueError):
+                _missing[key] = time.monotonic()
                 raise StickerPackError("Sticker pack not found.")
             logger.warning(f"GetStickerSet failed for {key}: {type(e).__name__}: {e}")
             raise StickerPackError("Could not read the sticker pack from Telegram.")
@@ -482,14 +542,15 @@ async def _run_job(client, name: str, root: str, job: Job, privileged: bool, max
             docs = docs[:MAX_STICKERS]
         if not docs:
             raise StickerPackError("The sticker pack is empty.")
-        if not privileged and not _allow_build():
+        if not job.privileged and not _allow_build():
             raise StickerPackError("Too many sticker packs were converted in the last hour; try again later.")
 
         title = clean_title(getattr(sset, "title", ""), name)
         set_hash = int(getattr(sset, "hash", 0) or 0)
         job.total = len(docs)
         await asyncio.to_thread(os.makedirs, root, exist_ok=True)
-        work = await asyncio.to_thread(tempfile.mkdtemp, "sticker_pack_")
+        # in the cache directory itself: the finished file is moved with os.replace, which cannot cross file systems
+        work = await asyncio.to_thread(tempfile.mkdtemp, "", ".work-", root)
         try:
             kinds = [_kind(d) for d in docs]
             tasks = [asyncio.ensure_future(_download_one(client, d, k, os.path.join(work, f"{i}.bin"), dl_sem, job))
@@ -527,9 +588,13 @@ async def _run_job(client, name: str, root: str, job: Job, privileged: bool, max
                 notes.append(("failed", failed))
             result = PackResult(path=out, title=title, name=name, count=kept, total=int(getattr(sset, "count", len(docs)) or len(docs)),
                                 hash=set_hash, notes=notes)
-            result = await asyncio.to_thread(_store, root, key, result, out)
-            await asyncio.to_thread(_evict_cache, root, result.path)
-            _verified[key] = time.monotonic()
+            # A pack with missing stickers is stored with hash 0: Telegram never answers "not modified" for it,
+            # so the next request after SET_VERIFY_TTL builds it again instead of keeping the hole for days.
+            complete = not failed
+            result = await asyncio.to_thread(_store, root, key, result, out, set_hash if complete else 0)
+            await asyncio.to_thread(_evict_cache, root, os.path.dirname(result.path))
+            if complete:
+                _verified[key] = time.monotonic()
             return result
         finally:
             await asyncio.to_thread(shutil.rmtree, work, True)
@@ -546,22 +611,36 @@ def start_pack_job(client, name: str, root: str, privileged: bool = False, max_b
         return None, cached
     job = _inflight.get(key)
     if job is not None:
+        if job.waiters >= MAX_WAITERS:
+            raise StickerPackError("Many people are waiting for this sticker pack; try again in a few minutes.")
+        job.waiters += 1
+        job.privileged = job.privileged or privileged     # an owner joining a stranger's job is not held to the stranger limits
         return job, None
+    missed = _missing.get(key)
+    if missed is not None and time.monotonic() - missed < NEGATIVE_TTL:
+        raise StickerPackError("Sticker pack not found.")
     if len(_inflight) >= MAX_QUEUED_JOBS:
         raise StickerPackError("Too many sticker packs are being converted right now; try again in a few minutes.")
     job = Job(key)
+    job.privileged = privileged
+    job.waiters = 1
     _inflight[key] = job
 
     async def runner():
         try:
-            return await asyncio.wait_for(_run_job(client, name, root, job, privileged, max_bytes), timeout=JOB_TIMEOUT)
+            return await asyncio.wait_for(_run_job(client, name, root, job, job.privileged, max_bytes), timeout=JOB_TIMEOUT)
         except asyncio.TimeoutError:
             raise StickerPackError("Converting took too long and was stopped.")
         finally:
-            _inflight.pop(key, None)
+            pass
+
+    def _finished(t):
+        if _inflight.get(key) is job:     # also runs when the task was cancelled before runner() started
+            del _inflight[key]
+        t.cancelled() or t.exception()    # never "exception was never retrieved"
 
     job.task = asyncio.ensure_future(runner())
-    job.task.add_done_callback(lambda t: t.cancelled() or t.exception())   # never "exception was never retrieved"
+    job.task.add_done_callback(_finished)
     return job, None
 
 

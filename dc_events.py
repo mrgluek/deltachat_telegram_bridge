@@ -483,6 +483,9 @@ async def _async_handle_sticker_pack(bot, accid: int, dc_chat_id: int, name: str
     _preview_privileged.set(bool(privileged))
     status_id = None
 
+    async def areact(*args):
+        await asyncio.to_thread(_react, *args)   # a synchronous RPC behind a lock: never on the event loop
+
     async def tell(text):
         try:
             await _send_preview_reply(bot, accid, dc_chat_id, MsgData(text=text))
@@ -490,9 +493,15 @@ async def _async_handle_sticker_pack(bot, accid: int, dc_chat_id: int, name: str
             logger.debug(f"Sticker pack {name}: reply failed: {e}")
 
     try:
+        if not privileged:
+            # the same stranger budgets as the post previews, checked before any Telegram call or download
+            if _preview_bytes_today() >= PREVIEW_DAILY_BYTES or not allow_command_reply():
+                logger.info(f"Sticker pack {name}: stranger budget used up; not converting")
+                await areact(bot, accid, dc_msg_id, "⛔")
+                return
         client = _bot_module.userbot_client
         if not (client and client.is_connected()):
-            _react(bot, accid, dc_msg_id, "❌")
+            await areact(bot, accid, dc_msg_id, "❌")
             await tell("❌ The Telegram userbot is not connected; try again later.")
             return
         db_dir = os.path.dirname(os.path.abspath(database.DB_PATH)) if database.DB_PATH != ":memory:" else tempfile.gettempdir()
@@ -500,19 +509,23 @@ async def _async_handle_sticker_pack(bot, accid: int, dc_chat_id: int, name: str
         try:
             job, cached = sticker_packs.start_pack_job(client, name, root, privileged=privileged, max_bytes=_bot_module.MAX_ATTACHMENT_SIZE)
         except sticker_packs.StickerPackError as e:
-            _react(bot, accid, dc_msg_id, "⛔")
+            await areact(bot, accid, dc_msg_id, "⛔")
             await tell(f"⛔ {e}")
             return
         res = cached
+        last_text = None
         if job is not None:
             while not job.task.done():
                 await asyncio.wait({job.task}, timeout=STICKER_STATUS_INTERVAL)
                 if job.task.done():
                     break
                 text = f"⏳ converting ({job.done}/{job.total})" if job.total else "⏳ converting"
+                if text == last_text:
+                    continue     # an edit is a real message on the relay: not for identical text
+                last_text = text
                 try:
+                    await _wait_for_global_dc_rate_limit()
                     if status_id is None:
-                        await _wait_for_global_dc_rate_limit()
                         status_id = await asyncio.to_thread(_bot_module._dc_send_msg_with_stats, bot, accid, dc_chat_id, MsgData(text=text))
                     else:
                         await asyncio.to_thread(bot.rpc.send_edit_request, accid, status_id, text)
@@ -523,17 +536,17 @@ async def _async_handle_sticker_pack(bot, accid: int, dc_chat_id: int, name: str
             raise sticker_packs.StickerPackError("The sticker app is gone from the cache; send the link again.")
         await _send_preview_reply(bot, accid, dc_chat_id, MsgData(text=_sticker_caption(res), file=res.path))
         logger.info(f"Sticker pack {name}: delivered {res.count}/{res.total} stickers ({'cache' if res.from_cache else 'built'})")
-        _react(bot, accid, dc_msg_id, "☑️")
+        await areact(bot, accid, dc_msg_id, "☑️")
     except _PreviewBudgetExceeded:
-        _react(bot, accid, dc_msg_id, "⛔")
+        await areact(bot, accid, dc_msg_id, "⛔")
         await tell("⛔ The daily limit for files sent to strangers is used up; try again tomorrow.")
     except sticker_packs.StickerPackError as e:
         logger.info(f"Sticker pack {name}: {e}")
-        _react(bot, accid, dc_msg_id, "❌")
+        await areact(bot, accid, dc_msg_id, "❌")
         await tell(f"❌ {e}")
     except Exception as e:
         logger.error(f"Sticker pack {name} failed: {type(e).__name__}: {e}", exc_info=True)
-        _react(bot, accid, dc_msg_id, "❌")
+        await areact(bot, accid, dc_msg_id, "❌")
         await tell("❌ Could not convert the sticker pack.")
     finally:
         if status_id is not None:
@@ -805,8 +818,7 @@ def _handle_dc_message(bot, accid, event):
 
         sticker_name = None if is_bot_sender else sticker_packs.parse_sticker_set_link(raw_text)
         if sticker_name:
-            is_owner_sender = _bot_module._is_dc_admin(bot, accid, msg.from_id)
-            is_privileged = bool(is_owner_sender or _bot_module._dc_subadmin_fp(bot, accid, msg.from_id))
+            is_privileged = is_privileged_sender(bot, accid, msg.from_id)   # cached for a minute: no RPC per message
             if not is_privileged and not sticker_packs.allow_user_request(msg.from_id):
                 logger.debug("Sticker pack request limit exceeded for DC contact %s", msg.from_id)
                 _react(bot, accid, msg.id, "⛔")

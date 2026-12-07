@@ -16,9 +16,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Telegram-supplied titles are cleaned (control and bidirectional characters removed), shown in the app only as text, escaped in `data.js` and `manifest.toml`, and reduced to letters, digits, spaces and `-()` for the file name.
 
 ### Load (what runs how often)
-- Per request: one regex, one per-contact check (3 per 10 minutes; the owner and sub-admins are exempt) and, on a cache hit, nothing else for up to 10 minutes, then one `GetStickerSet` call.
-- Per cache miss: one `GetStickerSet`, one download per sticker (never one per requester), at most 6 downloads at a time for all jobs together (a semaphore), 2 packs converted at a time and 10 waiting (more are refused), 20 conversions an hour for strangers, files sent to strangers count against the existing `PREVIEW_DAILY_MB` budget. Image checks and zipping run in one worker thread per job. No database or config read in the per-sticker path. No new timer.
+- Per request: one regex, one per-contact check (3 per 10 minutes; the owner and sub-admins are exempt; the sender's privilege comes from the one-minute cache, no RPC per message) and, on a cache hit, nothing else for up to 10 minutes, then one `GetStickerSet` call. Strangers also share the existing reply budget and the `PREVIEW_DAILY_MB` byte budget, both checked before any Telegram call, and 60 `GetStickerSet` calls an hour; a set that does not exist is remembered for 10 minutes; at most 5 requests wait on one job.
+- Per cache miss: one `GetStickerSet`, one download per sticker (never one per requester), at most 3 downloads at a time, the same semaphore the userbot's channel relays use (`rpc_proxy`), so a pack and the relays share one budget, 2 packs converted at a time and 10 waiting (more are refused), 20 conversions an hour for strangers, files sent to strangers count against the existing `PREVIEW_DAILY_MB` budget. Image checks and zipping run in one worker thread per job. No database or config read in the per-sticker path. No new timer.
 - Measured with a generated 120-sticker pack and a fake client: 1 `GetStickerSet`, 120 downloads, 0.04 s CPU for checking and zipping. `tests/test_sticker_packs.py` uses 150 stickers and asserts these counts and the concurrency bound; with the bound removed it fails.
+
+### Changed after the pre-merge audit (Gemini Neon security and load passes, findings verified by hand)
+- The scratch directory is created inside the cache directory (a build moved the finished file with `os.replace` from `TMPDIR`, which fails across file systems outside the compose setup); the sweep after a build now protects the new entry (it compared a directory with a file path) and sweeps one at a time.
+- `meta.json` is data on disk: the file it names must be a regular, non-symlink file inside the cache, otherwise the entry is ignored.
+- Images: `imaging.check_pixels` and a 2048 px side limit before decoding; the icon is shrunk before its canvas is made (a 1 x 30000 image used to need a 3.6 GB canvas); a sticker whose document size is over 1 MB is not downloaded; file reads and deletes no longer run on the event loop, and neither do the reactions.
+- Download and set timeouts are 90 s and 75 s, above Telethon's 60 s FloodWait sleep, and a job with 4 timeouts stops instead of retrying every sticker.
+- A pack with missing stickers is stored so that Telegram's hash never matches (it is rebuilt after 10 minutes), not kept as current for days.
+- An owner joining a stranger's job lifts its limits; a link with a Unicode look-alike letter (Kelvin sign, long s, dotted I) no longer matches; a job cancelled before it started no longer holds a queue slot; status edits are paced by the global send limiter and skipped when the text did not change.
+
 
 ## [2.40.2] - 2026-12-03
 
