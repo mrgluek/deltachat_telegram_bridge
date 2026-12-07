@@ -96,6 +96,8 @@ class Base(unittest.TestCase):
         dc_helpers._privilege_cache.clear()
 
     def tearDown(self):
+        import rpc_proxy
+        rpc_proxy._download_semaphore = None      # the process-wide semaphore must not leak into other test files
         self.tmp.cleanup()
 
     def run_job(self, client, name="cats", **kw):
