@@ -287,6 +287,7 @@ USERBOT_SESSION_PATH = os.environ.get("USERBOT_SESSION_PATH", "userbot_session")
 from dc_events import (
     _react,
     _async_handle_direct_tg_post,
+    _async_handle_sticker_pack,
     handle_dc_info_message,
     handle_dc_message,
     handle_dc_message_changed,

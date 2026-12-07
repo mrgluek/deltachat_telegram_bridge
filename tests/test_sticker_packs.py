@@ -1,0 +1,502 @@
+"""2.41.0: a t.me/addstickers/<name> link becomes a WebXDC sticker app.
+
+The scale tests (150 stickers) bound the calls a conversion makes: one GetStickerSet, one download per
+sticker, at most DOWNLOAD_CONCURRENCY at the same time, one job for any number of requests for the same
+set, nothing from the database. TestNaiveCodeFails shows the concurrency bound is a real check: the
+obvious unbounded gather exceeds it."""
+import asyncio
+import io
+import json
+import os
+import sys
+import tempfile
+import time
+import unittest
+import zipfile
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import bot
+import database
+import dc_events
+import sticker_packs as sp
+from PIL import Image
+
+
+def _webp(color=(200, 30, 30, 255), size=(64, 64)) -> bytes:
+    buf = io.BytesIO()
+    Image.new("RGBA", size, color).save(buf, format="WEBP")
+    return buf.getvalue()
+
+
+class StickerSetNotModified:
+    pass
+
+
+def _doc(i, mime="image/webp"):
+    return SimpleNamespace(id=i, mime_type=mime, attributes=[SimpleNamespace(alt="😀")])
+
+
+class FakeClient:
+    """Stands in for the Telethon userbot client."""
+
+    def __init__(self, n=150, title="Cats", set_hash=111, mimes=None, delay=0.003, blob=None):
+        self.n, self.title, self.hash, self.delay = n, title, set_hash, delay
+        self.mimes = mimes or {}
+        self.blob = blob
+        self.set_calls = []
+        self.downloads = []
+        self.active = 0
+        self.peak = 0
+        self.fail_ids = set()
+
+    def is_connected(self):
+        return True
+
+    async def __call__(self, req):
+        self.set_calls.append(req.hash)
+        await asyncio.sleep(self.delay)
+        if req.hash == self.hash:
+            return StickerSetNotModified()
+        if self.title == "__missing__":
+            raise type("StickersetInvalidError", (Exception,), {})()
+        docs = [_doc(i, self.mimes.get(i, "image/webp")) for i in range(self.n)]
+        return SimpleNamespace(set=SimpleNamespace(title=self.title, hash=self.hash, count=self.n), documents=docs)
+
+    async def download_media(self, doc, file=None, thumb=None):
+        self.downloads.append((doc.id, thumb))
+        self.active += 1
+        self.peak = max(self.peak, self.active)
+        try:
+            await asyncio.sleep(self.delay)
+            if doc.id in self.fail_ids:
+                raise RuntimeError("boom")
+            with open(file, "wb") as f:
+                f.write(self.blob if self.blob is not None else _webp((doc.id % 250, 40, 90, 255)))
+            return file
+        finally:
+            self.active -= 1
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = os.path.join(self.tmp.name, "cache", "stickers")
+        sp._inflight.clear()
+        sp._verified.clear()
+        sp._user_requests.clear()
+        sp._builds.clear()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_job(self, client, name="cats", **kw):
+        async def go():
+            job, cached = sp.start_pack_job(client, name, self.root, **kw)
+            return cached if job is None else await job.task
+        return asyncio.run(go())
+
+    @staticmethod
+    def zipnames(res):
+        zf = zipfile.ZipFile(res.path)
+        return zf.namelist(), zf
+
+
+class TestLinkParsing(unittest.TestCase):
+    def test_only_a_message_that_is_just_the_link(self):
+        ok = ["t.me/addstickers/Cats", "https://t.me/addstickers/Cats", "http://t.me/addstickers/Cats/", "  https://t.me/addstickers/Cats\n",
+              "https://www.t.me/addstickers/Cats", "telegram.me/addstickers/Cats", "HTTPS://T.ME/ADDSTICKERS/Cats_1"]
+        for text in ok:
+            self.assertIsNotNone(sp.parse_sticker_set_link(text), text)
+        self.assertEqual(sp.parse_sticker_set_link("https://t.me/addstickers/Cats_1?x=1".split("?")[0]), "Cats_1")
+        bad = ["look https://t.me/addstickers/Cats", "https://t.me/addstickers/Cats please", "/stickers https://t.me/addstickers/Cats",
+               "https://t.me/addstickers/", "https://t.me/addstickers/Cats?start=1", "https://t.me/addemoji/Cats", "https://t.me/durov/42",
+               "https://evil.example/t.me/addstickers/Cats", "https://t.me/addstickers/Ca ts", "https://t.me/addstickers/Cats\nhttps://t.me/addstickers/Dogs",
+               "", None]
+        for text in bad:
+            self.assertIsNone(sp.parse_sticker_set_link(text), text)
+
+
+class TestBuild(Base):
+    def test_package_has_the_app_and_every_sticker(self):
+        res = self.run_job(FakeClient(n=5))
+        names, zf = self.zipnames(res)
+        for n in ("index.html", "app.js", "data.js", "style.css", "manifest.toml", "icon.png"):
+            self.assertIn(n, names)
+        self.assertEqual(sorted(n for n in names if n.startswith("s/")), [f"s/{i}.webp" for i in range(1, 6)])
+        data = zf.read("data.js").decode()
+        pack = json.loads(data[len("window.PACK="):].rstrip(";\n"))
+        self.assertEqual(pack["title"], "Cats")
+        self.assertEqual(len(pack["items"]), 5)
+        self.assertEqual(res.count, 5)
+        self.assertTrue(res.path.endswith("Cats.xdc"))
+        js = zf.read("app.js").decode()
+        self.assertIn("sendToChat", js)
+        self.assertIn("Стикерпак", js)
+        self.assertIn("Тапните по иконке чтобы увеличить предпросмотр. Долгий тап, чтобы отправить в чат.", js)
+
+    def test_telegram_supplied_title_is_escaped_and_the_file_name_is_safe(self):
+        evil = '</script><img src=x onerror=alert(1)>"‮../../etc/passwd\n '
+        res = self.run_job(FakeClient(n=2, title=evil))
+        names, zf = self.zipnames(res)
+        data = zf.read("data.js").decode()
+        self.assertNotIn("<", data)
+        self.assertNotIn(" ", data)
+        self.assertNotIn("‮", data)
+        self.assertNotIn("onerror", zf.read("index.html").decode())
+        manifest = zf.read("manifest.toml").decode()
+        self.assertEqual(manifest.count("\n"), 2)          # name and icon: the title cannot add a line
+        base = os.path.basename(res.path)
+        self.assertNotIn("/", base)
+        self.assertNotIn("..", base)
+        self.assertNotIn("‮", base)
+        self.assertTrue(base.endswith(".xdc"))
+        self.assertTrue(os.path.realpath(res.path).startswith(os.path.realpath(self.root)))
+        # the title goes into the page only as textContent, never as markup
+        js = zf.read("app.js").decode()
+        self.assertNotIn("innerHTML", js)
+
+    def test_empty_or_hostile_title_falls_back_to_the_set_name(self):
+        self.assertEqual(sp.safe_filename("‮​", "cats"), "cats.xdc")
+        self.assertEqual(sp.safe_filename("a/b\\c:d*?", "x"), "a_b_c_d.xdc")
+        self.assertLessEqual(len(sp.safe_filename("я" * 500, "x").encode()), 130)
+
+    def test_animated_and_video_use_the_stored_preview_and_say_so(self):
+        client = FakeClient(n=6, mimes={1: "application/x-tgsticker", 2: "video/webm"})
+        res = self.run_job(client)
+        thumbs = {i: t for i, t in client.downloads}
+        self.assertEqual(thumbs[0], None)
+        self.assertEqual(thumbs[1], -1)
+        self.assertEqual(thumbs[2], -1)
+        self.assertEqual(res.count, 6)
+        self.assertIn(("previews", 2), res.notes)
+        self.assertTrue(any("2 animated or video" in line for line in sp.describe_notes(res)))
+
+    def test_a_failed_download_is_skipped_and_reported(self):
+        client = FakeClient(n=5)
+        client.fail_ids = {3}
+        res = self.run_job(client)
+        self.assertEqual(res.count, 4)
+        self.assertIn(("failed", 1), res.notes)
+
+    def test_nothing_downloaded_is_an_error(self):
+        client = FakeClient(n=3)
+        client.fail_ids = {0, 1, 2}
+        with self.assertRaises(sp.StickerPackError):
+            self.run_job(client)
+        self.assertEqual(sp._inflight, {})
+
+    def test_unknown_set_is_reported(self):
+        with self.assertRaisesRegex(sp.StickerPackError, "not found"):
+            self.run_job(FakeClient(title="__missing__"))
+
+    def test_too_big_is_shrunk_then_trimmed_and_the_user_is_told(self):
+        import random
+        rnd = random.Random(1)
+        noisy = io.BytesIO()
+        Image.frombytes("RGBA", (512, 512), bytes(rnd.randrange(256) for _ in range(512 * 512 * 4))).save(noisy, format="WEBP", lossless=True)
+        blob = noisy.getvalue()
+        n = 12
+        limit = sp.XDC_OVERHEAD + 3 * 1024 * 1024
+        client = FakeClient(n=n, blob=blob)
+        res = self.run_job(client, max_bytes=limit)
+        self.assertLessEqual(os.path.getsize(res.path), limit)
+        kinds = [k for k, _ in res.notes]
+        self.assertIn("shrunk", kinds)
+        self.assertTrue(any("attachment limit" in line for line in sp.describe_notes(res)))
+
+    def test_impossible_limit_is_an_error(self):
+        with self.assertRaises(sp.StickerPackError):
+            self.run_job(FakeClient(n=2), max_bytes=1000)
+
+    def test_more_than_the_cap_is_cut_and_reported(self):
+        res = self.run_job(FakeClient(n=sp.MAX_STICKERS + 5, delay=0))
+        self.assertEqual(res.count, sp.MAX_STICKERS)
+        self.assertIn(("truncated", 5), res.notes)
+
+
+class TestScale(Base):
+    N = 150
+
+    def test_150_stickers_calls_are_bounded(self):
+        client = FakeClient(n=self.N)
+        # the database must not be touched per sticker (or at all) by a conversion
+        with patch.object(database, "_connect", side_effect=AssertionError("database read in the sticker path")), \
+                patch.object(database, "get_config", side_effect=AssertionError("config read in the sticker path")):
+            res = self.run_job(client)
+        self.assertEqual(res.count, self.N)
+        self.assertEqual(len(client.set_calls), 1)
+        self.assertEqual(len(client.downloads), self.N)                  # one download per sticker, none twice
+        self.assertEqual(len({i for i, _ in client.downloads}), self.N)
+        self.assertLessEqual(client.peak, 6)
+        self.assertGreater(client.peak, 1)                               # and it really is parallel
+
+    def test_many_requests_for_one_set_share_one_job(self):
+        client = FakeClient(n=self.N)
+
+        async def go():
+            starts = [sp.start_pack_job(client, "cats", self.root) for _ in range(25)]
+            jobs = {id(j) for j, c in starts if j}
+            self.assertEqual(len(jobs), 1)
+            results = await asyncio.gather(*[j.task for j, c in starts])
+            return results
+        results = asyncio.run(go())
+        self.assertEqual(len({r.path for r in results}), 1)
+        self.assertEqual(len(client.set_calls), 1)
+        self.assertEqual(len(client.downloads), self.N)
+
+    def test_different_sets_are_limited_together(self):
+        clients = [FakeClient(n=60) for _ in range(2)]
+        total_active = {"now": 0, "peak": 0}
+        orig = FakeClient.download_media
+
+        async def counted(self, doc, file=None, thumb=None):
+            total_active["now"] += 1
+            total_active["peak"] = max(total_active["peak"], total_active["now"])
+            try:
+                return await orig(self, doc, file=file, thumb=thumb)
+            finally:
+                total_active["now"] -= 1
+
+        async def go():
+            jobs = [sp.start_pack_job(c, f"set{i}", self.root)[0] for i, c in enumerate(clients)]
+            await asyncio.gather(*[j.task for j in jobs])
+        with patch.object(FakeClient, "download_media", counted):
+            asyncio.run(go())
+        self.assertLessEqual(total_active["peak"], 6)
+
+    def test_queue_is_capped(self):
+        async def go():
+            client = FakeClient(n=3, delay=0.05)
+            for i in range(sp.MAX_QUEUED_JOBS):
+                sp.start_pack_job(client, f"set{i}", self.root)
+            with self.assertRaises(sp.StickerPackError):
+                sp.start_pack_job(client, "one_too_many", self.root)
+            for j in list(sp._inflight.values()):
+                j.task.cancel()
+            await asyncio.gather(*[j.task for j in list(sp._inflight.values())], return_exceptions=True)
+        asyncio.run(go())
+
+    def test_stranger_build_budget_per_hour(self):
+        for _ in range(sp.MAX_BUILDS_PER_HOUR):
+            self.assertTrue(sp._allow_build())
+        with self.assertRaisesRegex(sp.StickerPackError, "last hour"):
+            self.run_job(FakeClient(n=3), privileged=False)
+        res = self.run_job(FakeClient(n=3), name="owners", privileged=True)     # the owner is not held to it
+        self.assertEqual(res.count, 3)
+
+    def test_per_user_rate_limit(self):
+        self.assertTrue(all(sp.allow_user_request(7) for _ in range(sp.PER_USER_REQUESTS)))
+        self.assertFalse(sp.allow_user_request(7))
+        self.assertTrue(sp.allow_user_request(8))
+
+
+class TestNaiveCodeFails(unittest.TestCase):
+    def test_unbounded_gather_breaks_the_concurrency_bound(self):
+        """The naive version (all downloads at once) peaks at N; the check in TestScale would fail on it."""
+        client = FakeClient(n=150)
+
+        async def naive():
+            await asyncio.gather(*[client.download_media(_doc(i), file=os.devnull) for i in range(150)])
+        with patch("builtins.open", MagicMock()):
+            asyncio.run(naive())
+        self.assertGreater(client.peak, 6)
+
+
+class TestCache(Base):
+    def test_hit_costs_nothing_then_revalidates_with_the_hash_then_rebuilds_on_change(self):
+        client = FakeClient(n=10)
+        first = self.run_job(client)
+        self.assertFalse(first.from_cache)
+        calls, downloads = len(client.set_calls), len(client.downloads)
+
+        # 1. within SET_VERIFY_TTL: no Telegram call at all
+        again = self.run_job(client)
+        self.assertTrue(again.from_cache)
+        self.assertEqual(again.path, first.path)
+        self.assertEqual((len(client.set_calls), len(client.downloads)), (calls, downloads))
+
+        # 2. later: one GetStickerSet carrying the cached hash; unchanged means "not modified", no downloads
+        sp._verified.clear()
+        again = self.run_job(client)
+        self.assertTrue(again.from_cache)
+        self.assertEqual(client.set_calls[-1], 111)
+        self.assertEqual(len(client.downloads), downloads)
+
+        # 3. the set was updated on Telegram: new hash, rebuilt, new directory
+        sp._verified.clear()
+        client.hash = 222
+        client.n = 11
+        rebuilt = self.run_job(client)
+        self.assertFalse(rebuilt.from_cache)
+        self.assertEqual(rebuilt.count, 11)
+        self.assertNotEqual(os.path.dirname(rebuilt.path), os.path.dirname(first.path))
+        self.assertEqual(len(client.downloads), downloads + 11)
+        self.assertTrue(self.run_job(client).from_cache)
+
+    def test_entry_survives_a_day_and_is_swept_after_ttl(self):
+        res = self.run_job(FakeClient(n=3))
+        d = os.path.dirname(res.path)
+        day_old = time.time() - 86400 - 60
+        os.utime(d, (day_old, day_old))
+        sp._evict_cache(self.root)
+        self.assertTrue(os.path.isdir(d))                       # CACHE_TTL is longer than the promised 24 h
+        old = time.time() - sp.CACHE_TTL - 60
+        os.utime(d, (old, old))
+        sp._evict_cache(self.root)
+        self.assertFalse(os.path.isdir(d))
+
+    def test_cache_size_cap_removes_the_oldest_first(self):
+        a = self.run_job(FakeClient(n=3), name="seta")
+        b = self.run_job(FakeClient(n=3), name="setb")
+        os.utime(os.path.dirname(a.path), (time.time() - 500, time.time() - 500))
+        with patch.object(sp, "CACHE_MAX_BYTES", os.path.getsize(b.path) + 10):
+            sp._evict_cache(self.root)
+        self.assertFalse(os.path.exists(a.path))
+        self.assertTrue(os.path.exists(b.path))
+
+
+class TestHandler(Base):
+    def setUp(self):
+        super().setUp()
+        self.db = tempfile.TemporaryDirectory()
+        self.old_db = database.DB_PATH
+        database.DB_PATH = os.path.join(self.db.name, "t.db")
+        self.sent, self.reacts = [], []
+
+    def tearDown(self):
+        database.DB_PATH = self.old_db
+        self.db.cleanup()
+        super().tearDown()
+
+    def run_handler(self, client, privileged=False, interval=60.0, rpc=None):
+        async def fake_send(b, accid, chat_id, md):
+            self.sent.append(md)
+
+        b = MagicMock()
+        b.rpc = rpc or MagicMock()
+        with patch.object(bot, "userbot_client", client), \
+                patch.object(dc_events, "_send_preview_reply", fake_send), \
+                patch.object(dc_events, "_react", lambda *a: self.reacts.append(a[3])), \
+                patch.object(dc_events, "STICKER_STATUS_INTERVAL", interval):
+            asyncio.run(dc_events._async_handle_sticker_pack(b, 1, 10, "cats", 55, privileged=privileged))
+        return b
+
+    def test_success_sends_the_xdc_with_the_title_and_reacts(self):
+        self.run_handler(FakeClient(n=4, title="My Cats"))
+        self.assertEqual(len(self.sent), 1)
+        self.assertTrue(self.sent[0].file.endswith("My Cats.xdc"))
+        self.assertIn("My Cats", self.sent[0].text)
+        self.assertEqual(self.reacts, ["☑️"])
+        self.assertTrue(os.path.isfile(self.sent[0].file))      # a cached file is kept after the send
+
+    def test_a_long_job_shows_progress_edits_it_and_removes_it(self):
+        client = FakeClient(n=40, delay=0.01)
+        rpc = MagicMock()
+        rpc.send_edit_request.return_value = None
+        sent_status = []
+
+        async def fake_status_send(b, accid, chat_id, md):
+            sent_status.append(md.text)
+            return 77
+
+        async def fake_wait():
+            return None
+
+        b = MagicMock(rpc=rpc)
+        with patch.object(bot, "userbot_client", client), \
+                patch.object(bot, "_dc_send_msg_with_stats", lambda b_, a, c, md: sent_status.append(md.text) or 77), \
+                patch.object(dc_events, "_wait_for_global_dc_rate_limit", fake_wait), \
+                patch.object(dc_events, "_send_preview_reply", AsyncMock(side_effect=lambda b_, a, c, md: self.sent.append(md))), \
+                patch.object(dc_events, "_react", lambda *a: self.reacts.append(a[3])), \
+                patch.object(dc_events, "STICKER_STATUS_INTERVAL", 0.05):
+            asyncio.run(dc_events._async_handle_sticker_pack(b, 1, 10, "cats", 55))
+        self.assertTrue(sent_status[0].startswith("⏳ converting ("), sent_status)
+        self.assertRegex(sent_status[0], r"\(\d+/40\)")
+        self.assertTrue(rpc.send_edit_request.called)
+        self.assertRegex(rpc.send_edit_request.call_args[0][2], r"⏳ converting \(\d+/40\)")
+        rpc.delete_messages.assert_called_once_with(1, [77])
+        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(self.reacts, ["☑️"])
+
+    def test_a_fast_job_sends_no_status_message(self):
+        rpc = MagicMock()
+        self.run_handler(FakeClient(n=3), rpc=rpc)
+        rpc.send_edit_request.assert_not_called()
+        rpc.delete_messages.assert_not_called()
+
+    def test_failure_says_why(self):
+        self.run_handler(FakeClient(title="__missing__"))
+        self.assertEqual(self.reacts, ["❌"])
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn("not found", self.sent[0].text)
+        self.assertIsNone(self.sent[0].file)
+
+    def test_offline_userbot_is_reported(self):
+        self.run_handler(None)
+        self.assertEqual(self.reacts, ["❌"])
+        self.assertIn("userbot", self.sent[0].text)
+
+    def test_the_daily_file_budget_applies(self):
+        calls = []
+
+        async def send(b_, a, c, md):
+            calls.append(md)
+            if md.file:
+                raise dc_events._PreviewBudgetExceeded()
+        b = MagicMock()
+        with patch.object(bot, "userbot_client", FakeClient(n=2)), patch.object(dc_events, "_send_preview_reply", send), \
+                patch.object(dc_events, "_react", lambda *a: self.reacts.append(a[3])):
+            asyncio.run(dc_events._async_handle_sticker_pack(b, 1, 10, "cats", 55))
+        self.assertEqual(self.reacts, ["⛔"])
+        self.assertIn("daily limit", calls[-1].text)
+
+
+class TestTrigger(unittest.TestCase):
+    def _fire(self, text, from_id=99, admin=False, allow=True):
+        mock_bot = MagicMock()
+        mock_bot.has_command.return_value = False
+        mock_bot.rpc.get_basic_chat_info.return_value = {"type": 1}
+        ev = MagicMock()
+        ev.command = None
+        ev.msg.chat_id, ev.msg.from_id, ev.msg.id, ev.msg.text = 10, from_id, 55, text
+        loop = MagicMock()
+        loop.is_running.return_value = True
+        scheduled, reacts = [], []
+        handler = MagicMock(return_value="coro")
+        with patch.object(bot, "main_loop", loop), patch.object(bot, "_async_handle_sticker_pack", handler), \
+                patch.object(bot, "_async_handle_direct_tg_post", MagicMock()) as direct, \
+                patch.object(bot, "_is_dc_admin", return_value=admin), patch.object(bot, "_dc_subadmin_fp", return_value=None), \
+                patch.object(sp, "allow_user_request", return_value=allow), \
+                patch("dc_events.asyncio.run_coroutine_threadsafe", lambda c, l: scheduled.append(c) if c == "coro" else c.close()), \
+                patch.object(dc_events, "_react", lambda *a: reacts.append(a[3])):
+            dc_events.handle_dc_message(mock_bot, 1, ev)
+        return handler, scheduled, reacts, direct
+
+    def test_a_bare_link_starts_a_job(self):
+        handler, scheduled, reacts, direct = self._fire("https://t.me/addstickers/Cats")
+        handler.assert_called_once_with(unittest.mock.ANY, 1, 10, "Cats", 55, privileged=False)
+        self.assertEqual(scheduled, ["coro"])
+        self.assertEqual(reacts, ["⏳"])
+        direct.assert_not_called()
+
+    def test_a_link_inside_text_does_nothing(self):
+        handler, scheduled, reacts, _ = self._fire("see https://t.me/addstickers/Cats now")
+        handler.assert_not_called()
+        self.assertEqual(scheduled, [])
+
+    def test_over_the_per_user_limit_is_refused_with_a_reaction(self):
+        handler, scheduled, reacts, _ = self._fire("t.me/addstickers/Cats", allow=False)
+        handler.assert_not_called()
+        self.assertEqual(reacts, ["⛔"])
+
+    def test_the_owner_is_not_rate_limited(self):
+        handler, scheduled, reacts, _ = self._fire("t.me/addstickers/Cats", admin=True, allow=False)
+        handler.assert_called_once()
+        self.assertEqual(handler.call_args.kwargs, {"privileged": True})
+
+
+if __name__ == "__main__":
+    unittest.main()

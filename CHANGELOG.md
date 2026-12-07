@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.41.0] - 2026-12-07
+
+### Added
+- **A message that is only a sticker pack link (`t.me/addstickers/<name>`, optionally `https://`, nothing else in the message) is answered with a WebXDC sticker app.** No command is needed, and a link inside other text does nothing. The userbot fetches the whole set (`GetStickerSetRequest`), downloads every sticker and sends one `.xdc` named after the set title. The app shows a numbered grid titled "Стикерпак" / "Sticker pack" (Russian or English by the device language); a tap zooms the sticker, a long tap sends it to a chat with `webxdc.sendToChat` as `sticker.webp`. The long-tap send needs a Delta Chat client that implements `sendToChat`; the app says so when it does not.
+- Progress: the message gets a ⏳ reaction at once, then ☑️ when done, ⛔ when a limit refused it and ❌ when it failed (a reply says why: set not found, userbot offline, Telegram flood wait, nothing could be downloaded). A conversion that takes over a minute also shows one status message `⏳ converting (42/100)`, edited once a minute and removed when the file is sent (a reaction cannot carry text).
+- Static stickers are included unchanged. Animated (`.tgs`) and video (`.webm`) stickers are not rendered, because that needs a Lottie player in every app; the still preview Telegram keeps for them is used instead and the reply says how many. A sticker that cannot be downloaded is skipped and counted. A set is cut at 200 stickers.
+- Size: if the app would exceed `MAX_ATTACHMENT_SIZE_MB` the stickers are re-encoded at 256 px, then the last ones are left out; the reply says which happened.
+- Cache: the finished app is kept in `data/cache/stickers/<name>/<set hash>/`. A cached pack is checked against Telegram at most every 10 minutes with `GetStickerSetRequest(hash=...)`, which answers "not modified" for an unchanged set; an updated set has a new hash and is rebuilt. Entries unused for 3 days are deleted, and the directory is capped at 300 MB. Several requests for the same set at the same time share one conversion.
+- Telegram-supplied titles are cleaned (control and bidirectional characters removed), shown in the app only as text, escaped in `data.js` and `manifest.toml`, and reduced to letters, digits, spaces and `-()` for the file name.
+
+### Load (what runs how often)
+- Per request: one regex, one per-contact check (3 per 10 minutes; the owner and sub-admins are exempt) and, on a cache hit, nothing else for up to 10 minutes, then one `GetStickerSet` call.
+- Per cache miss: one `GetStickerSet`, one download per sticker (never one per requester), at most 6 downloads at a time for all jobs together (a semaphore), 2 packs converted at a time and 10 waiting (more are refused), 20 conversions an hour for strangers, files sent to strangers count against the existing `PREVIEW_DAILY_MB` budget. Image checks and zipping run in one worker thread per job. No database or config read in the per-sticker path. No new timer.
+- Measured with a generated 120-sticker pack and a fake client: 1 `GetStickerSet`, 120 downloads, 0.04 s CPU for checking and zipping. `tests/test_sticker_packs.py` uses 150 stickers and asserts these counts and the concurrency bound; with the bound removed it fails.
+
 ## [2.40.2] - 2026-12-03
 
 Patch release for two bugs seen in production on 2026-12-03: the link bug has been there since 2.39.0, the avatar bug since 2.40.0.
