@@ -156,7 +156,7 @@ _INDEX_HTML = """<!DOCTYPE html>
 <title>Stickers</title><link rel="stylesheet" href="style.css"></head>
 <body><header><h1 id="h"></h1><p id="sub"></p><p id="hint"></p></header>
 <main id="grid"></main><div id="zoom" hidden><img id="big" alt=""><span id="zn"></span></div><div id="toast" hidden></div>
-<script src="data.js"></script><script src="app.js"></script></body></html>
+<script src="webxdc.js"></script><script src="data.js"></script><script src="app.js"></script></body></html>
 """
 
 _STYLE_CSS = """:root{color-scheme:light dark;--bg:#fff;--fg:#1c1c1e;--mut:#6b6b70;--cell:#f1f1f4;--bd:#d9d9de}

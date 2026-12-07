@@ -160,6 +160,16 @@ class TestBuild(Base):
         self.assertIn("Стикерпак", js)
         self.assertIn("Тапните по иконке чтобы увеличить предпросмотр. Долгий тап, чтобы отправить в чат.", js)
 
+    def test_index_loads_webxdc_js_before_app_js(self):
+        # the client injects window.webxdc only when index.html asks for the client-provided webxdc.js
+        res = self.run_job(FakeClient(n=2))
+        names, zf = self.zipnames(res)
+        self.assertNotIn("webxdc.js", names)   # provided by the client, never packed
+        html = zf.read("index.html").decode()
+        self.assertIn('<script src="webxdc.js"></script>', html)
+        self.assertLess(html.index('src="webxdc.js"'), html.index('src="data.js"'))
+        self.assertLess(html.index('src="webxdc.js"'), html.index('src="app.js"'))
+
     def test_telegram_supplied_title_is_escaped_and_the_file_name_is_safe(self):
         evil = '</script><img src=x onerror=alert(1)>"‮../../etc/passwd\n '
         res = self.run_job(FakeClient(n=2, title=evil))
