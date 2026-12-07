@@ -274,10 +274,10 @@ def _icon(item: _Item) -> Optional[bytes]:
         return None
 
 
-def _write_xdc(path: str, title: str, items: List[_Item]) -> int:
+def _write_xdc(path: str, title: str, items: List[_Item], icon_src: Optional[_Item] = None) -> int:
     from formatting import _clean_toml_string
     entries = [{"f": f"s/{i + 1}.{it.ext}", "x": it.ext, "e": it.emoji} for i, it in enumerate(items)]
-    icon = _icon(items[0]) if items else None
+    icon = (_icon(icon_src) if icon_src else None) or (_icon(items[0]) if items else None)   # the set's own thumbnail, else the first sticker
     manifest = f'name = "{_clean_toml_string(title[:80])}"\n' + ('icon = "icon.png"\n' if icon else "")
     with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("index.html", _INDEX_HTML)
@@ -292,7 +292,7 @@ def _write_xdc(path: str, title: str, items: List[_Item]) -> int:
     return os.path.getsize(path)
 
 
-def _build_package(path: str, title: str, items: List[_Item], limit: int) -> tuple:
+def _build_package(path: str, title: str, items: List[_Item], limit: int, icon_src: Optional[_Item] = None) -> tuple:
     """Write the .xdc. Returns (kept item count, notes). Over the limit the stickers are re-encoded
     smaller first, then the last ones are dropped."""
     notes = []
@@ -308,12 +308,12 @@ def _build_package(path: str, title: str, items: List[_Item], limit: int) -> tup
         if kept < len(items):
             notes.append(("dropped", len(items) - kept))
             items = items[:kept]
-    size = _write_xdc(path, title, items)
+    size = _write_xdc(path, title, items, icon_src)
     while size > limit and len(items) > 1:       # the estimate above ignores zip headers: trim once more
         drop = max(1, len(items) // 20)
         items = items[:-drop]
         notes = [n for n in notes if n[0] != "dropped"] + [("dropped", -1)]
-        size = _write_xdc(path, title, items)
+        size = _write_xdc(path, title, items, icon_src)
     if size > limit:
         raise StickerPackError(f"The sticker app is {size // 1024 // 1024} MB, over the {limit // 1024 // 1024} MB attachment limit.")
     return len(items), notes
@@ -439,6 +439,28 @@ def _semaphores():
     return st
 
 
+async def _download_set_thumb(client, name: str, sset, sem: asyncio.Semaphore) -> Optional[_Item]:
+    """The set's own thumbnail (the one Telegram shows in its sticker list) as a still image, or None.
+    One extra download per build. Only static sets: the thumbnail of an animated or video set is a .tgs or
+    .webm, not a still, so those packs use their first sticker's preview as before. Any failure is None."""
+    version = getattr(sset, "thumb_version", None)
+    if not version or getattr(sset, "animated", False) or getattr(sset, "videos", False):
+        return None
+    try:
+        from telethon.tl.types import InputStickerSetShortName, InputStickerSetThumb
+        loc = InputStickerSetThumb(stickerset=InputStickerSetShortName(name), thumb_version=version)
+        async with sem:
+            data = await asyncio.wait_for(client.download_file(loc, file=bytes, dc_id=getattr(sset, "thumb_dc_id", None)), timeout=DOWNLOAD_TIMEOUT)
+        if not data or len(data) > STICKER_MAX_BYTES:
+            return None
+        return await asyncio.to_thread(_normalise, bytes(data))     # the same pixel and side limits as a sticker
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        logger.info(f"Sticker set thumbnail failed for {name}: {type(e).__name__}")
+        return None
+
+
 def _kind(doc) -> str:
     mime = (getattr(doc, "mime_type", "") or "").lower()
     if mime == "application/x-tgsticker":
@@ -553,6 +575,7 @@ async def _run_job(client, name: str, root: str, job: Job, privileged: bool, max
         work = await asyncio.to_thread(tempfile.mkdtemp, "", ".work-", root)
         try:
             kinds = [_kind(d) for d in docs]
+            thumb_item = await _download_set_thumb(client, name, sset, dl_sem)
             tasks = [asyncio.ensure_future(_download_one(client, d, k, os.path.join(work, f"{i}.bin"), dl_sem, job))
                      for i, (d, k) in enumerate(zip(docs, kinds))]
             try:
@@ -576,7 +599,7 @@ async def _run_job(client, name: str, root: str, job: Job, privileged: bool, max
                     items.append(it)
                 if not items:
                     raise StickerPackError("None of the stickers could be downloaded.")
-                kept, more = _build_package(out, title, items, max_bytes)
+                kept, more = _build_package(out, title, items, max_bytes, thumb_item)
                 return kept, more, failed
 
             kept, more, failed = await asyncio.to_thread(work_thread)

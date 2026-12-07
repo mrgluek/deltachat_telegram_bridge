@@ -51,6 +51,10 @@ class FakeClient:
         self.active = 0
         self.peak = 0
         self.fail_ids = set()
+        self.thumb_version = None
+        self.thumb_bytes = None
+        self.thumb_fail = False
+        self.thumb_calls = []
 
     def is_connected(self):
         return True
@@ -63,7 +67,15 @@ class FakeClient:
         if self.title == "__missing__":
             raise type("StickersetInvalidError", (Exception,), {})()
         docs = [_doc(i, self.mimes.get(i, "image/webp")) for i in range(self.n)]
-        return SimpleNamespace(set=SimpleNamespace(title=self.title, hash=self.hash, count=self.n), documents=docs)
+        sset = SimpleNamespace(title=self.title, hash=self.hash, count=self.n, thumb_version=self.thumb_version,
+                               thumb_dc_id=2, animated=False, videos=False)
+        return SimpleNamespace(set=sset, documents=docs)
+
+    async def download_file(self, loc, file=None, dc_id=None):
+        self.thumb_calls.append((loc, dc_id))
+        if self.thumb_fail:
+            raise RuntimeError("no thumb")
+        return self.thumb_bytes
 
     async def download_media(self, doc, file=None, thumb=None):
         self.downloads.append((doc.id, thumb))
@@ -655,6 +667,62 @@ class TestHandlerBudgets(TestHandler):
             asyncio.run(dc_events._async_handle_sticker_pack(MagicMock(), 1, 10, "cats", 55, privileged=True))
         self.assertTrue(threads)
         self.assertNotIn(threading.main_thread(), threads)
+
+
+class TestSetThumbnailIcon(Base):
+    def _icon_color(self, res):
+        with zipfile.ZipFile(res.path) as zf:
+            im = Image.open(io.BytesIO(zf.read("icon.png"))).convert("RGBA")
+        self.assertEqual(im.size, (sp.ICON_SIZE, sp.ICON_SIZE))
+        return im.getpixel((sp.ICON_SIZE // 2, sp.ICON_SIZE // 2))[:3]
+
+    def test_the_sets_own_thumbnail_is_the_icon(self):
+        client = FakeClient(n=3)
+        client.thumb_version = 7
+        client.thumb_bytes = _webp((0, 255, 0, 255), (100, 100))
+        res = self.run_job(client)
+        self.assertEqual(len(client.thumb_calls), 1)               # one extra download, however many stickers
+        loc, dc = client.thumb_calls[0]
+        self.assertEqual((loc.thumb_version, dc), (7, 2))
+        self.assertEqual(loc.stickerset.short_name, "cats")
+        r, g, b = self._icon_color(res)
+        self.assertTrue(g > 240 and r < 15 and b < 15, (r, g, b))
+
+    def test_no_thumbnail_uses_the_first_sticker(self):
+        client = FakeClient(n=3)                                     # thumb_version None
+        res = self.run_job(client)
+        self.assertEqual(client.thumb_calls, [])
+        self.assertEqual(self._icon_color(res), (0, 40, 90))         # sticker 0 of FakeClient
+
+    def test_a_failed_or_bad_thumbnail_uses_the_first_sticker(self):
+        for fail, data in ((True, None), (False, b"not an image"), (False, None)):
+            client = FakeClient(n=3)
+            client.thumb_version, client.thumb_fail, client.thumb_bytes = 7, fail, data
+            res = self.run_job(client, name=f"s{fail}{bool(data)}")
+            self.assertEqual(res.count, 3)
+            self.assertEqual(self._icon_color(res), (0, 40, 90))
+
+    def test_animated_set_does_not_use_the_thumbnail_file(self):
+        client = FakeClient(n=3)
+        client.thumb_version, client.thumb_bytes = 7, _webp((0, 255, 0, 255))
+        orig = FakeClient.__call__
+
+        async def animated(self, req):
+            res = await orig(self, req)
+            res.set.animated = True
+            return res
+        with patch.object(FakeClient, "__call__", animated):
+            res = self.run_job(client)
+        self.assertEqual(client.thumb_calls, [])
+        self.assertEqual(self._icon_color(res), (0, 40, 90))
+
+    def test_an_oversized_thumbnail_is_refused(self):
+        client = FakeClient(n=3)
+        buf = io.BytesIO()
+        Image.new("RGBA", (30000, 1), (0, 255, 0, 255)).save(buf, format="PNG")
+        client.thumb_version, client.thumb_bytes = 7, buf.getvalue()
+        res = self.run_job(client)
+        self.assertEqual(self._icon_color(res), (0, 40, 90))
 
 
 class TestTrigger(unittest.TestCase):
