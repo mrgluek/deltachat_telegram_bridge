@@ -107,9 +107,38 @@ class TestBotSide(TapBase):
         self.assertEqual(len(self.sent), 1)
         self.assertEqual(len(self.answers), 1)
 
-    def test_an_app_not_sent_by_the_bot_is_ignored(self):
-        self.tap(self.req(), from_id=12)                 # a forwarded copy, or a user's own copy of the app
+    def test_a_forwarded_copy_of_a_sticker_app_is_never_served_but_answered_at_once(self):
+        with self.assertLogs(dc_events.logger, "INFO") as cm:
+            self.tap(self.req(), from_id=12)             # a forwarded copy, or a user's own copy of the app
+        self.assertEqual(self.sent, [])                  # security rule unchanged: only the bot's own app is served
+        self.assertEqual(self.answers, [(55, {"k": "err", "id": RID, "r": "foreign"})])   # 2.42.1: the app need not wait
+        self.assertTrue(any("not sent by the bot" in m and "err/foreign" in m for m in cm.output))
+
+    def test_the_foreign_answer_is_given_once_per_request(self):
+        self.tap(self.req(), from_id=12)
+        self.tap(self.req(), from_id=12)
+        self.assertEqual(len(self.answers), 1)
+
+    def test_a_foreign_app_that_is_not_a_sticker_app_gets_no_answer(self):
+        other = os.path.join(self.tmp.name, "post.xdc")
+        with zipfile.ZipFile(other, "w") as zf:
+            zf.writestr("index.html", "<html>")
+        self.tap(self.req(), file=other, from_id=12)
         self.assertEqual((self.sent, self.answers), ([], []))
+
+    def test_every_step_of_a_tap_is_logged_with_ids_only(self):
+        with self.assertLogs(dc_events.logger, "INFO") as cm:
+            self.tap(dict(self.req(), n="SecretName"))
+        out = "\n".join(cm.output)
+        for part in ("Sticker tap: msg 55 serial 7 request " + RID, "sent to chat 10", "ack sent on msg 55"):
+            self.assertIn(part, out)
+        self.assertNotIn("SecretName", out)
+        self.assertNotIn(self.tmp.name, out)
+
+    def test_a_rejection_is_logged(self):
+        with self.assertLogs(dc_events.logger, "INFO") as cm:
+            self.tap(self.req(), viewtype="Text")
+        self.assertTrue(any("not a webxdc message" in m for m in cm.output))
 
     def test_a_message_that_is_not_an_app_is_ignored(self):
         self.tap(self.req(), viewtype="Text")
@@ -242,6 +271,25 @@ class TestBotSide(TapBase):
 
 
 class TestEventGate(unittest.TestCase):
+    def test_an_update_event_is_logged_when_it_reaches_the_handler(self):
+        sp._tap_events.clear()
+        loop = MagicMock()
+        loop.is_running.return_value = True
+
+        def fake_run(coro, lp):
+            coro.close()
+        with patch.object(bot, "main_loop", loop), patch.object(asyncio, "run_coroutine_threadsafe", fake_run), \
+                self.assertLogs(dc_events.logger, "INFO") as cm:
+            dc_events.handle_dc_webxdc_update(MagicMock(), 1, SimpleNamespace(msg_id=5, status_update_serial=3))
+            dc_events.handle_dc_webxdc_update(MagicMock(), 1, SimpleNamespace(msg_id="5", status_update_serial=3))
+        self.assertTrue(any("Webxdc update event: msg 5 serial 3" in m for m in cm.output))
+        self.assertTrue(any("no usable msg_id" in m for m in cm.output))
+
+    def test_the_core_event_carries_the_fields_the_handler_reads(self):
+        from deltachat2.types import CoreEvent
+        ev = CoreEvent({"kind": "WebxdcStatusUpdate", "msgId": 5, "statusUpdateSerial": 3})   # core's JSON-RPC spelling
+        self.assertEqual((ev.msg_id, ev.status_update_serial), (5, 3))
+
     def setUp(self):
         sp._tap_events.clear()
 
@@ -287,7 +335,7 @@ class TestAppStructure(TapBase):
         self.assertIn(f"ACK_MS={sp.ACK_TIMEOUT_MS}", js)
         self.assertEqual(js.count("viaChat(q.s,true)"), 2)        # the timeout and the err branch
         self.assertIn("sendToChat", js)
-        self.assertEqual(sp.ACK_TIMEOUT_MS, 20000)
+        self.assertEqual(sp.ACK_TIMEOUT_MS, 10000)
 
     def test_pack_json_names_the_cache_entry_and_build(self):
         d = json.loads(zipfile.ZipFile(self.res.path).read("pack.json"))
@@ -296,7 +344,7 @@ class TestAppStructure(TapBase):
         self.assertEqual(sp._read_cache(self.root, "cats").build, self.res.build)
 
     def test_an_app_of_the_old_format_is_rebuilt(self):
-        self.assertEqual(sp.APP_FORMAT, 3)
+        self.assertEqual(sp.APP_FORMAT, 4)
 
 
 HARNESS = r"""
@@ -325,6 +373,7 @@ setTimeout(()=>{
  const id=out.updates.length?out.updates[0][0].payload.id:null;
  if(scenario==='ack')listener({payload:{k:'ack',id}});
  if(scenario==='err')listener({payload:{k:'err',id,r:'gone'}});
+ if(scenario==='echo')listener({payload:out.updates[0][0].payload});
  if(scenario==='stranger')listener({payload:{k:'ack',id:'someoneelse12345'}});
  setTimeout(()=>{out.toast=ids.toast.textContent;console.log(JSON.stringify(out));process.exit(0)},Number(ack)+150);
 },600);
@@ -363,6 +412,10 @@ class TestAppRunsInNode(TapBase):
         self.assertEqual(len(o["updates"]), 1)
         self.assertEqual(o["chat"], ["sticker.webp"])
         self.assertIn("did not answer", o["toast"])
+
+    def test_the_own_update_echo_is_not_taken_for_an_answer(self):
+        o = self.run_app("echo")
+        self.assertEqual(o["chat"], ["sticker.webp"])      # the app's own request is echoed to its listener; only the timeout answers
 
     def test_an_error_answer_falls_back_at_once(self):
         o = self.run_app("err", ack=5000)

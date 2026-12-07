@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.42.1] - 2026-12-07
+
+### Fixed
+- **A long tap in a forwarded sticker app waited 20 s on "Sending…" and then fell back to a picture.** The owner's tap in a chat where the app was not the bot's own message (a forwarded copy) was dropped silently: 2.42.0 returned without a reply or a log line when the app message was not sent by the bot, so the app waited for its whole timeout. The security rule is unchanged (the bot still serves only an app it sent itself), but a request from a sticker app of this bot's format that the bot did not send is now answered at once with `{k:'err', r:'foreign'}` (once per request id), and the app, including apps already sent, falls back to `sendToChat` in about a second. An app that is not a sticker app (no `pack.json`) still gets no answer. The tap is the only thing in the update the bot reads; it now also opens `pack.json` of a foreign copy (4 KB at most) before refusing.
+- The wait for the bot is 10 s instead of 20 s (`ACK_TIMEOUT_MS`), the last resort for a bot that is offline or not in the chat. `APP_FORMAT` 4: a cached pack is rebuilt on its next request so that the new app carries the shorter wait; apps already sent keep 20 s (they still get the fast error above).
+
+### Added
+- INFO log lines for every step of the tap path, ids only (no names, files or paths): `Webxdc update event: msg M serial S` (also for ignored or rate-limited events), `Sticker tap: msg M serial S request R sticker #N`, the rejection reason (`not a webxdc message`, `not a sticker app`, `request already handled`, `not sent by the bot ... answering err/foreign`, `rate limit`, the pack error), `sticker <pack>#N sent to chat C`, `ack sent on msg M`; a failed answer is a WARNING. Updates that are not sticker requests (the bot's own acks) are logged at DEBUG only.
+- Tests: the foreign copy is answered but never served and only once; non-sticker foreign apps stay silent; each step is logged without the tapper's name; the core event fields (`msgId`, `statusUpdateSerial`) reach the handler as `msg_id`, `status_update_serial`; the app does not take the echo of its own request for an answer.
+
+### Load
+- One extra `send_webxdc_status_update` per foreign-copy tap, bounded by the same event limit (120 a minute) and the request-id LRU. One log line per update event at INFO (at most 120 a minute, the existing limit). No timer, no loop.
+
 ## [2.42.0] - 2026-12-07
 
 ### Changed
