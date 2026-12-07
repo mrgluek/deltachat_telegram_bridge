@@ -29,6 +29,7 @@ import json
 import logging
 import os
 import re
+import tempfile
 import threading
 import time
 from typing import Optional
@@ -36,6 +37,7 @@ from functools import wraps
 from weakref import WeakKeyDictionary
 
 import database
+import sticker_packs
 from deltachat2 import MsgData, SystemMessageType
 from telegram import ReactionTypeEmoji
 
@@ -461,6 +463,99 @@ async def _async_handle_direct_tg_post(bot, accid: int, dc_chat_id: int, usernam
         _react(bot, accid, dc_msg_id, "❌")
 
 
+STICKER_STATUS_INTERVAL = 60.0   # a long conversion shows "(done/total)" after this long, then refreshes at this rate
+
+
+def _sticker_caption(res) -> str:
+    import sticker_packs
+    lines = [f"🎴 {res.title}", f"{res.count} stickers"]
+    lines += sticker_packs.describe_notes(res)
+    lines.append("Tap a sticker to enlarge it, long tap to send it to a chat.")
+    return "\n".join(lines)
+
+
+async def _async_handle_sticker_pack(bot, accid: int, dc_chat_id: int, name: str, dc_msg_id: Optional[int], privileged: bool = False):
+    """A message that is only a t.me/addstickers/<name> link: build (or fetch from the cache) the
+    WebXDC sticker app and send it. The caller has set the "⏳" reaction. The progress is a "⏳" status
+    message that appears after a minute and is edited once a minute (a reaction cannot carry text)."""
+    import bot as _bot_module
+    import sticker_packs
+    _preview_privileged.set(bool(privileged))
+    status_id = None
+
+    async def areact(*args):
+        await asyncio.to_thread(_react, *args)   # a synchronous RPC behind a lock: never on the event loop
+
+    async def tell(text):
+        try:
+            await _send_preview_reply(bot, accid, dc_chat_id, MsgData(text=text))
+        except Exception as e:
+            logger.debug(f"Sticker pack {name}: reply failed: {e}")
+
+    try:
+        if not privileged:
+            # the same stranger budgets as the post previews, checked before any Telegram call or download
+            if _preview_bytes_today() >= PREVIEW_DAILY_BYTES or not allow_command_reply():
+                logger.info(f"Sticker pack {name}: stranger budget used up; not converting")
+                await areact(bot, accid, dc_msg_id, "⛔")
+                return
+        client = _bot_module.userbot_client
+        if not (client and client.is_connected()):
+            await areact(bot, accid, dc_msg_id, "❌")
+            await tell("❌ The Telegram userbot is not connected; try again later.")
+            return
+        db_dir = os.path.dirname(os.path.abspath(database.DB_PATH)) if database.DB_PATH != ":memory:" else tempfile.gettempdir()
+        root = os.path.join(db_dir, "cache", "stickers")
+        try:
+            job, cached = sticker_packs.start_pack_job(client, name, root, privileged=privileged, max_bytes=_bot_module.MAX_ATTACHMENT_SIZE)
+        except sticker_packs.StickerPackError as e:
+            await areact(bot, accid, dc_msg_id, "⛔")
+            await tell(f"⛔ {e}")
+            return
+        res = cached
+        last_text = None
+        if job is not None:
+            while not job.task.done():
+                await asyncio.wait({job.task}, timeout=STICKER_STATUS_INTERVAL)
+                if job.task.done():
+                    break
+                text = f"⏳ converting ({job.done}/{job.total})" if job.total else "⏳ converting"
+                if text == last_text:
+                    continue     # an edit is a real message on the relay: not for identical text
+                last_text = text
+                try:
+                    await _wait_for_global_dc_rate_limit()
+                    if status_id is None:
+                        status_id = await asyncio.to_thread(_bot_module._dc_send_msg_with_stats, bot, accid, dc_chat_id, MsgData(text=text))
+                    else:
+                        await asyncio.to_thread(bot.rpc.send_edit_request, accid, status_id, text)
+                except Exception as e:
+                    logger.debug(f"Sticker pack {name}: status update failed: {e}")
+            res = job.task.result()   # raises what the job raised
+        if not res or not os.path.isfile(res.path):
+            raise sticker_packs.StickerPackError("The sticker app is gone from the cache; send the link again.")
+        await _send_preview_reply(bot, accid, dc_chat_id, MsgData(text=_sticker_caption(res), file=res.path))
+        logger.info(f"Sticker pack {name}: delivered {res.count}/{res.total} stickers ({'cache' if res.from_cache else 'built'})")
+        await areact(bot, accid, dc_msg_id, "☑️")
+    except _PreviewBudgetExceeded:
+        await areact(bot, accid, dc_msg_id, "⛔")
+        await tell("⛔ The daily limit for files sent to strangers is used up; try again tomorrow.")
+    except sticker_packs.StickerPackError as e:
+        logger.info(f"Sticker pack {name}: {e}")
+        await areact(bot, accid, dc_msg_id, "❌")
+        await tell(f"❌ {e}")
+    except Exception as e:
+        logger.error(f"Sticker pack {name} failed: {type(e).__name__}: {e}", exc_info=True)
+        await areact(bot, accid, dc_msg_id, "❌")
+        await tell("❌ Could not convert the sticker pack.")
+    finally:
+        if status_id is not None:
+            try:
+                await asyncio.to_thread(bot.rpc.delete_messages, accid, [status_id])
+            except Exception as e:
+                logger.debug(f"Sticker pack {name}: could not remove the status message: {e}")
+
+
 def handle_dc_info_message(bot, accid, event):
     """Handle Delta Chat system/info messages (like member additions)."""
     import bot as _bot_module
@@ -721,7 +816,21 @@ def _handle_dc_message(bot, accid, event):
             except Exception:
                 pass
 
-        if not is_bot_sender:
+        sticker_name = None if is_bot_sender else sticker_packs.parse_sticker_set_link(raw_text)
+        if sticker_name:
+            is_privileged = is_privileged_sender(bot, accid, msg.from_id)   # cached for a minute: no RPC per message
+            if not is_privileged and not sticker_packs.allow_user_request(msg.from_id):
+                logger.debug("Sticker pack request limit exceeded for DC contact %s", msg.from_id)
+                _react(bot, accid, msg.id, "⛔")
+            elif _bot_module.main_loop and _bot_module.main_loop.is_running():
+                logger.info(f"Detected sticker pack link {sticker_name} in DC chat {dc_chat_id}")
+                _react(bot, accid, msg.id, "⏳")
+                asyncio.run_coroutine_threadsafe(
+                    _bot_module._async_handle_sticker_pack(bot, accid, dc_chat_id, sticker_name, msg.id, privileged=is_privileged),
+                    _bot_module.main_loop)
+            else:
+                _react(bot, accid, msg.id, "❌")
+        elif not is_bot_sender:
             tg_post_m = _find_direct_post_link(raw_text)
             if tg_post_m:
                 post_username = tg_post_m.group(1)
