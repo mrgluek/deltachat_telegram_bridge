@@ -288,6 +288,7 @@ from dc_events import (
     _react,
     _async_handle_direct_tg_post,
     _async_handle_sticker_pack,
+    handle_dc_webxdc_update,
     handle_dc_info_message,
     handle_dc_message,
     handle_dc_message_changed,
@@ -323,6 +324,7 @@ def _register_dc_cli_hooks():
     dc_cli.on(events.RawEvent(EventType.MSGS_CHANGED))(handle_dc_message_changed)
     dc_cli.on(events.RawEvent(EventType.MSG_DELETED))(handle_dc_msg_deleted)
     dc_cli.on(events.RawEvent(events.EventType.REACTIONS_CHANGED))(handle_dc_reaction)
+    dc_cli.on(events.RawEvent(EventType.WEBXDC_STATUS_UPDATE))(handle_dc_webxdc_update)
 
 
 # Global references

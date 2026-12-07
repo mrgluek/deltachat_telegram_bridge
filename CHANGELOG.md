@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.42.0] - 2026-12-07
+
+### Changed
+- **A long tap on a sticker in the sticker app now makes the bot send a real Sticker message.** A webxdc cannot send one itself: Delta Chat desktop always asks core for a plain file, core turns an image file into an Image, and only the Sticker viewtype (the `Chat-Content: sticker` header) makes the other side show a sticker (`sendToChat` can only name a file and its bytes). So the app now sends the bot a status update `{k:'sticker', id, i, n}` (`webxdc.sendUpdate`, no info message) and shows "Sending…"; the bot answers with an update `{k:'ack', id}` (the app says "Sent") or `{k:'err', id}`. The sticker comes from the bot, in the same chat, under the tapper's name (`override_sender_name`, because a sticker has no caption). If no answer arrives within `ACK_TIMEOUT_MS` (20 s: chatmail delivery is normally 1-5 s a hop, and there are two hops plus the bot's send slot) or the answer is an error, the app falls back to the 2.41.1 `sendToChat`, which sends a picture the user sends themselves, with a toast saying so. That is also what happens when the bot is not in the chat the app was forwarded to. A client without `sendUpdate` goes straight to `sendToChat`. Tap to zoom is unchanged.
+- The bot trusts nothing in the update but a request id, an index and a display name. It acts only when the app message was sent by the bot itself in that chat and is a sticker app (the app carries a `pack.json` naming its cache entry and build id); the stickers are read from the cached `.xdc`, so a pack evicted from the cache or rebuilt since the app was sent answers an error and the app falls back. The index must be an integer inside the pack; a request id is acted on once (a bounded LRU of 1024 ids); the sticker is sent with `send_msg` and viewtype Sticker (the deprecated `send_sticker` is not used).
+- Limits: at most 8 stickers a minute into one chat and 40 a minute over all chats, then `{k:'err'}` and the app offers the picture. **Delta Chat does not tell the bot who sent a status update, so there is no per-sender limit and no check of who is tapping:** in a group any member can tap, and the per-chat cap is what bounds a burst. For the same reason the name on the sticker is the one the tapper's client reports (`webxdc.selfName`, cleaned of control and bidirectional characters, cut to 64); a member could claim another member's name. If the request has no name the sticker shows the bot's own name.
+- `APP_FORMAT` 3: apps cached by 2.41.x have no `pack.json` and are rebuilt on the next request. Apps already sent keep working through `sendToChat` (they never ask the bot, and the bot ignores updates from apps without `pack.json`).
+
+### Load (what runs how often)
+- Per tap: one status update in, one `get_webxdc_status_updates` and one `get_message` RPC, one zip read of one member, one `send_msg` and one ack update out, each in a worker thread; no loop over stickers or members, no database or config read. Nothing is stored per request but the 1024-entry request-id LRU and the rate counters.
+- Every status update of every app in the account reaches the handler (including the bot's own acks): one counter check, at most 120 a minute examined (`TAP_EVENTS_PER_MIN`), the rest dropped before any RPC. No new timer.
+- Each tap adds two status updates (request and answer) to the app message's history on every member's device; they are small and only grow with taps.
+
 ## [2.41.1] - 2026-12-07
 
 ### Added

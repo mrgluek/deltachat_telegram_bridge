@@ -29,6 +29,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import tempfile
 import threading
 import time
@@ -38,7 +39,7 @@ from weakref import WeakKeyDictionary
 
 import database
 import sticker_packs
-from deltachat2 import MsgData, SystemMessageType
+from deltachat2 import MessageViewtype, MsgData, SystemMessageType
 from telegram import ReactionTypeEmoji
 
 from formatting import TelegramRichPost, get_dc_help_text, _truncate, _format_telegram_entities
@@ -504,8 +505,7 @@ async def _async_handle_sticker_pack(bot, accid: int, dc_chat_id: int, name: str
             await areact(bot, accid, dc_msg_id, "❌")
             await tell("❌ The Telegram userbot is not connected; try again later.")
             return
-        db_dir = os.path.dirname(os.path.abspath(database.DB_PATH)) if database.DB_PATH != ":memory:" else tempfile.gettempdir()
-        root = os.path.join(db_dir, "cache", "stickers")
+        root = _sticker_cache_root()
         try:
             job, cached = sticker_packs.start_pack_job(client, name, root, privileged=privileged, max_bytes=_bot_module.MAX_ATTACHMENT_SIZE)
         except sticker_packs.StickerPackError as e:
@@ -554,6 +554,85 @@ async def _async_handle_sticker_pack(bot, accid: int, dc_chat_id: int, name: str
                 await asyncio.to_thread(bot.rpc.delete_messages, accid, [status_id])
             except Exception as e:
                 logger.debug(f"Sticker pack {name}: could not remove the status message: {e}")
+
+
+def _sticker_cache_root() -> str:
+    db_dir = os.path.dirname(os.path.abspath(database.DB_PATH)) if database.DB_PATH != ":memory:" else tempfile.gettempdir()
+    return os.path.join(db_dir, "cache", "stickers")
+
+
+def handle_dc_webxdc_update(bot, accid, event):
+    """A webxdc status update arrived (2.42.0). Only a sticker request from our own sticker app does anything; every
+    other update of every app costs one counter check here and is dropped. The work runs on the main loop."""
+    import bot as _bot_module
+    msg_id = getattr(event, "msg_id", None)
+    serial = getattr(event, "status_update_serial", None)
+    if isinstance(msg_id, bool) or not isinstance(msg_id, int) or isinstance(serial, bool) or not isinstance(serial, int) or serial < 1:
+        return
+    if not _bot_module.main_loop or not _bot_module.main_loop.is_running() or not sticker_packs.allow_tap_event():
+        return
+    asyncio.run_coroutine_threadsafe(_async_handle_sticker_tap(bot, accid, msg_id, serial), _bot_module.main_loop)
+
+
+async def _async_handle_sticker_tap(bot, accid: int, msg_id: int, serial: int):
+    """Answer a "send me sticker i" status update with the sticker as a Sticker message in the same chat, then ack.
+
+    The sticker is shown under the tapper's name (override_sender_name, as bridged messages show their author):
+    a sticker has no caption. Delta Chat does not give the bot the sender of an update, so the name is the one the
+    tapper's client put in the request (webxdc.selfName), cleaned and cut to 64 characters; a member can claim
+    another member's name.
+
+    Trusted: only the app message itself (sent by the bot, a sticker app of the cache). The update says nothing but
+    a request id and an index. Per tap: one RPC for the update, one for the app message, one zip read, one send,
+    one ack, each off the event loop."""
+    import bot as _bot_module
+
+    async def answer(payload):
+        try:
+            await asyncio.to_thread(bot.rpc.send_webxdc_status_update, accid, msg_id, json.dumps({"payload": payload}), "")
+        except Exception as e:
+            logger.debug(f"Sticker tap: could not answer on msg {msg_id}: {e}")
+
+    tmp = rid = None
+    try:
+        raw = await asyncio.to_thread(bot.rpc.get_webxdc_status_updates, accid, msg_id, serial - 1)
+        tap = None
+        for item in json.loads(raw) if isinstance(raw, str) and len(raw) < 1_000_000 else []:
+            if isinstance(item, dict) and item.get("serial") == serial:
+                tap = sticker_packs.parse_tap(item.get("payload"))
+                break
+        if tap is None:
+            return                      # acks (our own), other apps, junk
+        rid, index, who = tap
+        msg = await asyncio.to_thread(bot.rpc.get_message, accid, msg_id)
+        if getattr(msg, "from_id", None) != 1 or getattr(msg, "viewtype", None) != "Webxdc" or not getattr(msg, "file", None):
+            return                      # not an app the bot sent itself (a forwarded copy, someone else's app)
+        ident = await asyncio.to_thread(sticker_packs.read_pack_identity, msg.file)
+        if ident is None:
+            return                      # not a sticker app
+        if not sticker_packs.first_request(msg_id, rid):
+            return                      # delivered twice
+        if not sticker_packs.allow_tap(msg.chat_id):
+            logger.info(f"Sticker tap in chat {msg.chat_id}: rate limit")
+            await answer({"k": "err", "id": rid, "r": "rate"})
+            return
+        tmp = await asyncio.to_thread(tempfile.mkdtemp, "tgb-sticker-")
+        try:
+            path = await asyncio.to_thread(sticker_packs.extract_sticker, _sticker_cache_root(), ident[0], ident[1], index, tmp)
+        except sticker_packs.StickerPackError as e:
+            logger.info(f"Sticker tap {ident[0]}#{index}: {e}")
+            await answer({"k": "err", "id": rid, "r": str(e)})
+            return
+        await _wait_for_global_dc_rate_limit()
+        await asyncio.to_thread(_bot_module._dc_send_msg_with_stats, bot, accid, msg.chat_id, MsgData(file=path, viewtype=MessageViewtype.STICKER, override_sender_name=who or None))
+        await answer({"k": "ack", "id": rid})
+    except Exception as e:
+        logger.warning(f"Sticker tap on msg {msg_id} failed: {type(e).__name__}: {e}")
+        if rid:
+            await answer({"k": "err", "id": rid, "r": "send"})
+    finally:
+        if tmp:
+            await asyncio.to_thread(shutil.rmtree, tmp, True)
 
 
 def handle_dc_info_message(bot, accid, event):
