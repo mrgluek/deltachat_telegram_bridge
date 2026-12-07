@@ -393,7 +393,7 @@ class TestHandler(Base):
         self.assertTrue(os.path.isfile(self.sent[0].file))      # a cached file is kept after the send
 
     def test_a_long_job_shows_progress_edits_it_and_removes_it(self):
-        client = FakeClient(n=40, delay=0.01)
+        client = FakeClient(n=40, delay=0.05)
         rpc = MagicMock()
         rpc.send_edit_request.return_value = None
         sent_status = []
