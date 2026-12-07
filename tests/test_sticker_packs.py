@@ -413,8 +413,8 @@ class TestHandler(Base):
                 patch.object(dc_events, "_react", lambda *a: self.reacts.append(a[3])), \
                 patch.object(dc_events, "STICKER_STATUS_INTERVAL", 0.05):
             asyncio.run(dc_events._async_handle_sticker_pack(b, 1, 10, "cats", 55))
-        self.assertTrue(sent_status[0].startswith("⏳ converting ("), sent_status)
-        self.assertRegex(sent_status[0], r"\(\d+/40\)")
+        self.assertEqual(len(sent_status), 1)                       # one status message, then edits
+        self.assertTrue(sent_status[0].startswith("⏳ converting"), sent_status)
         self.assertTrue(rpc.send_edit_request.called)
         self.assertRegex(rpc.send_edit_request.call_args[0][2], r"⏳ converting \(\d+/40\)")
         rpc.delete_messages.assert_called_once_with(1, [77])
