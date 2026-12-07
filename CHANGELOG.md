@@ -7,8 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [2.41.1] - 2026-12-07
 
+### Added
+- The sticker app has a footer like the post apps: "Stickers bridged at 2026-12-07 12:37 GMT by Delta Chat Telegram Bridge" (build time, UTC, to the minute; the project name is a link, opened the same way as in the post apps).
+
 ### Fixed
-- **The sticker app could not send a sticker ("This app cannot send to a chat").** The generated `index.html` did not load `webxdc.js`, so the Delta Chat client never injected `window.webxdc` and the long tap always took the "cannot send" branch. `index.html` now loads `webxdc.js` (provided by the client, not packed into the `.xdc`) before `data.js` and `app.js`. The `sendToChat({file:{name, base64}})` payload and the `sticker.webp` file name are unchanged; a test pins the script order.
+- **The sticker app could not send a sticker ("This app cannot send to a chat").** The generated `index.html` did not load `webxdc.js`, so the Delta Chat client never injected `window.webxdc` and the long tap always took the "cannot send" branch. `index.html` now loads `webxdc.js` (provided by the client, not packed into the `.xdc`) before `data.js` and `app.js`. The `sendToChat({file:{name, base64}})` payload and the `sticker.webp` file name are unchanged; a test pins the script order. Packs already cached by 2.41.0 would have kept being served without `webxdc.js`, so cache entries now carry an app-format number (`APP_FORMAT`, 2); an entry with another or no number is a miss and the pack is rebuilt (the old directory is removed by the normal sweep).
 
 ## [2.41.0] - 2026-12-07
 
