@@ -7,7 +7,9 @@ obvious unbounded gather exceeds it."""
 import asyncio
 import io
 import json
+import calendar
 import os
+import re
 import sys
 import tempfile
 import time
@@ -159,6 +161,28 @@ class TestBuild(Base):
         self.assertIn("sendToChat", js)
         self.assertIn("Стикерпак", js)
         self.assertIn("Тапните по иконке чтобы увеличить предпросмотр. Долгий тап, чтобы отправить в чат.", js)
+
+    def test_index_loads_webxdc_js_before_app_js(self):
+        # the client injects window.webxdc only when index.html asks for the client-provided webxdc.js
+        res = self.run_job(FakeClient(n=2))
+        names, zf = self.zipnames(res)
+        self.assertNotIn("webxdc.js", names)   # provided by the client, never packed
+        html = zf.read("index.html").decode()
+        self.assertIn('<script src="webxdc.js"></script>', html)
+        self.assertLess(html.index('src="webxdc.js"'), html.index('src="data.js"'))
+        self.assertLess(html.index('src="webxdc.js"'), html.index('src="app.js"'))
+
+    def test_footer_has_build_time_and_the_project_link(self):
+        res = self.run_job(FakeClient(n=2))
+        _, zf = self.zipnames(res)
+        html = zf.read("index.html").decode()
+        m = re.search(r"Stickers bridged at (\d{4}-\d\d-\d\d \d\d:\d\d) GMT by ", html)
+        self.assertIsNotNone(m)
+        built = calendar.timegm(time.strptime(m.group(1), "%Y-%m-%d %H:%M"))
+        self.assertLess(abs(time.time() - built), 120)
+        self.assertNotIn("@@", html)
+        self.assertIn('<a href="https://git.gluek.info/gluek/deltachat_telegram_bridge" target="_blank" rel="noopener noreferrer">Delta Chat Telegram Bridge</a>', html)
+        self.assertNotIn("Cats", html)   # no Telegram-supplied text in the static page
 
     def test_telegram_supplied_title_is_escaped_and_the_file_name_is_safe(self):
         evil = '</script><img src=x onerror=alert(1)>"‮../../etc/passwd\n '
@@ -507,6 +531,23 @@ class TestAuditFollowup(Base):
         with patch.object(sp, "CACHE_MAX_BYTES", 0):
             res = self.run_job(FakeClient(n=3))
         self.assertTrue(os.path.isfile(res.path))
+
+    def test_entry_built_by_an_older_app_format_is_not_served(self):
+        self.run_job(FakeClient(n=2))
+        meta_path = os.path.join(self.root, "cats", "meta.json")
+        with open(meta_path) as f:
+            meta = json.load(f)
+        self.assertEqual(meta["app_format"], sp.APP_FORMAT)
+        self.assertIsNotNone(sp._read_cache(self.root, "cats"))
+        for old in (sp.APP_FORMAT - 1, None, "2"):   # old format, missing marker (2.41.0), wrong type
+            bad = dict(meta)
+            if old is None:
+                bad.pop("app_format")
+            else:
+                bad["app_format"] = old
+            with open(meta_path, "w") as f:
+                json.dump(bad, f)
+            self.assertIsNone(sp._read_cache(self.root, "cats"), old)
 
     def test_meta_json_cannot_point_outside_the_cache(self):
         res = self.run_job(FakeClient(n=2))

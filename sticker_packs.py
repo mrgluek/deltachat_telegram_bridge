@@ -51,6 +51,8 @@ PER_USER_REQUESTS = 3              # per contact ...
 PER_USER_WINDOW = 600              # ... in this many seconds
 MAX_BUILDS_PER_HOUR = 20           # cache-miss builds strangers share (the owner and sub-admins are exempt)
 SET_VERIFY_TTL = 600               # a cached pack is revalidated with Telegram at most this often
+APP_FORMAT = 2                     # bump when the generated app changes; a cache entry of another format is a miss
+                                   # (1 = 2.41.0, no webxdc.js; 2 = 2.41.1)
 CACHE_TTL = 3 * 86400              # an unused cache entry is deleted after this (the minimum promised is 24 h)
 CACHE_MAX_BYTES = 300 * 1024 * 1024
 STICKER_MAX_BYTES = 1024 * 1024    # a single downloaded sticker (Telegram's own limit is 512 KB)
@@ -156,7 +158,8 @@ _INDEX_HTML = """<!DOCTYPE html>
 <title>Stickers</title><link rel="stylesheet" href="style.css"></head>
 <body><header><h1 id="h"></h1><p id="sub"></p><p id="hint"></p></header>
 <main id="grid"></main><div id="zoom" hidden><img id="big" alt=""><span id="zn"></span></div><div id="toast" hidden></div>
-<script src="data.js"></script><script src="app.js"></script></body></html>
+<footer id="ft">Stickers bridged at @@BRIDGED_AT@@ by <a href="https://git.gluek.info/gluek/deltachat_telegram_bridge" target="_blank" rel="noopener noreferrer">Delta Chat Telegram Bridge</a>.</footer>
+<script src="webxdc.js"></script><script src="data.js"></script><script src="app.js"></script></body></html>
 """
 
 _STYLE_CSS = """:root{color-scheme:light dark;--bg:#fff;--fg:#1c1c1e;--mut:#6b6b70;--cell:#f1f1f4;--bd:#d9d9de}
@@ -164,6 +167,7 @@ _STYLE_CSS = """:root{color-scheme:light dark;--bg:#fff;--fg:#1c1c1e;--mut:#6b6b
 *{box-sizing:border-box;-webkit-touch-callout:none;-webkit-user-select:none;user-select:none}
 body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.4 system-ui,sans-serif}
 header{padding:14px 14px 4px}h1{margin:0;font-size:20px}#sub{margin:2px 0 0;font-weight:600;overflow-wrap:anywhere}
+#ft{padding:0 14px 18px;font-size:12px;text-align:center;color:var(--mut)}#ft a{color:#2481cc;text-decoration:none}
 #hint{margin:6px 0 0;color:var(--mut);font-size:13px}
 main{display:grid;grid-template-columns:repeat(auto-fill,minmax(84px,1fr));gap:8px;padding:12px 14px 24px}
 .c{position:relative;aspect-ratio:1;background:var(--cell);border:1px solid var(--bd);border-radius:12px;padding:6px;touch-action:pan-y;cursor:pointer}
@@ -280,7 +284,9 @@ def _write_xdc(path: str, title: str, items: List[_Item], icon_src: Optional[_It
     icon = (_icon(icon_src) if icon_src else None) or (_icon(items[0]) if items else None)   # the set's own thumbnail, else the first sticker
     manifest = f'name = "{_clean_toml_string(title[:80])}"\n' + ('icon = "icon.png"\n' if icon else "")
     with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr("index.html", _INDEX_HTML)
+        # the build time is fixed text (UTC, minute precision), the same form as the post apps' footer
+        bridged_at = time.strftime("%Y-%m-%d %H:%M GMT", time.gmtime())
+        zf.writestr("index.html", _INDEX_HTML.replace("@@BRIDGED_AT@@", bridged_at))
         zf.writestr("style.css", _STYLE_CSS)
         zf.writestr("app.js", _APP_JS)
         zf.writestr("data.js", _data_js(title, entries))
@@ -343,6 +349,8 @@ def _read_cache(root: str, key: str) -> Optional[PackResult]:
     try:
         with open(os.path.join(_entry_dir(root, key), "meta.json"), "r", encoding="utf-8") as f:
             meta = json.load(f)
+        if meta.get("app_format") != APP_FORMAT:   # built by an older app template (or no marker): rebuild
+            return None
         path = os.path.join(_entry_dir(root, key), str(meta["dir"]), str(meta["file"]))
         # meta.json is data on disk: the file it names must be a regular file inside the cache
         real_root = os.path.realpath(root)
@@ -403,7 +411,7 @@ def _store(root: str, key: str, res: PackResult, built_path: str, meta_hash: Opt
     dest = os.path.join(dest_dir, fname)
     os.replace(built_path, dest)
     meta = {"hash": res.hash if meta_hash is None else meta_hash, "title": res.title, "name": res.name, "count": res.count, "total": res.total,
-            "notes": res.notes, "dir": hdir, "file": fname}
+            "notes": res.notes, "dir": hdir, "file": fname, "app_format": APP_FORMAT}
     tmp = os.path.join(_entry_dir(root, key), "meta.json.tmp")
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(meta, f)
