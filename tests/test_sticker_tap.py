@@ -23,6 +23,7 @@ import bot
 import dc_events
 import sticker_packs as sp
 from deltachat2 import MessageViewtype
+from deltachat2.types import Message
 from test_sticker_packs import Base, FakeClient
 
 RID = "abcdef0123456789"
@@ -52,7 +53,10 @@ class TapBase(Base):
         """Run the handler for one update; returns the acks and errs the bot answered with."""
         rpc = MagicMock()
         rpc.get_webxdc_status_updates.return_value = json.dumps([{"payload": payload, "serial": serial, "max_serial": serial}])
-        rpc.get_message.return_value = SimpleNamespace(from_id=from_id, viewtype=viewtype, file=file or self.app, chat_id=chat_id)
+        # The REAL shape: core's JSON (camelCase, `viewType`) wrapped by deltachat2's Message/AttrDict, which snake-cases
+        # the keys to `view_type`. 2.42.1 used SimpleNamespace(viewtype=...), a name the real object does not have,
+        # so every test passed while every real tap was rejected.
+        rpc.get_message.return_value = Message({"id": msg_id, "fromId": from_id, "viewType": viewtype, "file": file or self.app, "chatId": chat_id})
         rpc.send_webxdc_status_update.side_effect = lambda acc, mid, upd, d: self.answers.append((mid, json.loads(upd)["payload"]))
         b = MagicMock()
         b.rpc = rpc
@@ -139,6 +143,12 @@ class TestBotSide(TapBase):
         with self.assertLogs(dc_events.logger, "INFO") as cm:
             self.tap(self.req(), viewtype="Text")
         self.assertTrue(any("not a webxdc message" in m for m in cm.output))
+
+    def test_the_message_snapshot_has_view_type_and_no_viewtype(self):
+        m = Message({"fromId": 1, "viewType": "Webxdc", "file": "x", "chatId": 3})
+        self.assertEqual(m.view_type, MessageViewtype.WEBXDC)
+        self.assertFalse(hasattr(m, "viewtype"))          # the MsgData input name; reading it on a snapshot finds nothing
+        self.assertEqual((m.from_id, m.chat_id), (1, 3))
 
     def test_a_message_that_is_not_an_app_is_ignored(self):
         self.tap(self.req(), viewtype="Text")
@@ -236,7 +246,7 @@ class TestBotSide(TapBase):
             raise RuntimeError("no")
         rpc = MagicMock()
         rpc.get_webxdc_status_updates.return_value = json.dumps([{"payload": self.req(), "serial": 3}])
-        rpc.get_message.return_value = SimpleNamespace(from_id=1, viewtype="Webxdc", file=self.app, chat_id=10)
+        rpc.get_message.return_value = Message({"fromId": 1, "viewType": "Webxdc", "file": self.app, "chatId": 10})
         rpc.send_webxdc_status_update.side_effect = lambda acc, mid, upd, d: self.answers.append(json.loads(upd)["payload"])
         b = MagicMock()
         b.rpc = rpc
@@ -257,7 +267,7 @@ class TestBotSide(TapBase):
     def test_the_update_is_found_by_its_serial_not_by_position(self):
         rpc = MagicMock()
         rpc.get_webxdc_status_updates.return_value = json.dumps([{"payload": self.req(i=0), "serial": 4}, {"payload": self.req(i=1, rid="zzzzzzzzzzzz"), "serial": 5}])
-        rpc.get_message.return_value = SimpleNamespace(from_id=1, viewtype="Webxdc", file=self.app, chat_id=10)
+        rpc.get_message.return_value = Message({"fromId": 1, "viewType": "Webxdc", "file": self.app, "chatId": 10})
         b = MagicMock()
         b.rpc = rpc
 

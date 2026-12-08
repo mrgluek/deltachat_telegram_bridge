@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.42.2] - 2026-12-08
+
+### Fixed
+- **Every tap on a sticker app was rejected with "msg N is not a webxdc message".** The bot read the type of the app message as `msg.viewtype`. A message snapshot from core has no such field: core sends `viewType`, and deltachat2's `Message` (an `AttrDict`) snake-cases the keys to `view_type`; `viewtype` is only the name of the input field of `MsgData`. The lookup fell back to `None`, so the check failed for a real, freshly sent app (seen on de2: msgs 465082 and 465087, 2.42.1). Now `msg.view_type` is compared with `MessageViewtype.WEBXDC`. The rest of the tap path was re-read against the real types (`from_id` of the bot is `SpecialContactId.SELF` = 1, `msg.file` is the path in the account's blob dir, `pack.json` is read from that zip, the sticker goes out as `MsgData(viewtype=STICKER, override_sender_name=...)`, the ack is a `send_webxdc_status_update`).
+
+### Tests
+- Why the tests missed it: the fake RPC answered with `SimpleNamespace(viewtype="Webxdc", ...)`, a name the real object does not have, so the handler and the fake agreed with each other and nothing else. `tests/test_sticker_tap.py` now returns a real `deltachat2.types.Message` built from core-shaped JSON (`viewType`, `fromId`, `chatId`) and has a test that pins the field name.
+- `tests/e2e_sticker_tap.py`: an end-to-end check against a real core and a real chatmail relay (two throwaway accounts, securejoin, the real sticker app, the bridge's real handler). Skipped unless `TGB_E2E_RELAY` is set; not part of the normal run. See the file header.
+
+### Load
+- None: one attribute name changed in a per-tap path; no timer, no loop.
+
 ## [2.42.1] - 2026-12-07
 
 ### Fixed

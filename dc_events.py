@@ -619,7 +619,9 @@ async def _async_handle_sticker_tap(bot, accid: int, msg_id: int, serial: int):
         rid, index, who = tap
         logger.info(f"Sticker tap: msg {msg_id} serial {serial} request {rid} sticker #{index + 1}")
         msg = await asyncio.to_thread(bot.rpc.get_message, accid, msg_id)
-        if getattr(msg, "viewtype", None) != "Webxdc" or not getattr(msg, "file", None):
+        # The message snapshot names the type `view_type` (core's `viewType`, snake-cased by AttrDict); `viewtype` is only the
+        # MsgData input field. 2.42.1 read `viewtype`, which is never there, and rejected every tap (2.42.2).
+        if getattr(msg, "view_type", None) != MessageViewtype.WEBXDC or not getattr(msg, "file", None):
             logger.info(f"Sticker tap {rid}: rejected, msg {msg_id} is not a webxdc message")
             return
         ident = await asyncio.to_thread(sticker_packs.read_pack_identity, msg.file)
