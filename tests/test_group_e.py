@@ -187,28 +187,47 @@ class TestDownloads(DbTest):
         self.assertEqual(request.call_count, 1)
 
     def test_download_concurrency(self):
+        # The URL safety check runs in a worker thread (asyncio.to_thread), so a fixed number of
+        # event-loop yields does not guarantee that the allowed downloads have started. Wait on
+        # events instead of counting yields.
+        limit = 3
+        workers = 8
+
         async def scenario():
             active = peak = 0
+            at_limit = asyncio.Event()
             release = asyncio.Event()
             class BlockingStream(Stream):
                 async def aiter_bytes(self, chunk_size=65536):
                     nonlocal active, peak
                     active += 1
                     peak = max(peak, active)
-                    await release.wait()
-                    active -= 1
+                    if active >= limit:
+                        at_limit.set()
+                    try:
+                        await release.wait()
+                    finally:
+                        active -= 1
                     yield b'ok'
             async def download():
                 async with media._fetch_telegram_bytes('https://t.me/image', {}, 15, 100):
                     pass
             with patch('httpx.AsyncClient.stream', side_effect=lambda *a, **k: BlockingStream()):
-                tasks = [asyncio.create_task(download()) for _ in range(8)]
-                for _ in range(8):
-                    await asyncio.sleep(0)
-                self.assertEqual(active, 3)
-                release.set()
+                tasks = [asyncio.create_task(download()) for _ in range(workers)]
+                try:
+                    # The limit must be reached with enough workers (generous timeout, only hit on a real hang).
+                    await asyncio.wait_for(at_limit.wait(), 30)
+                    # Give the remaining workers every chance to overshoot: each round trip through
+                    # the thread pool lets the event loop run whatever became ready.
+                    for _ in range(workers):
+                        await asyncio.to_thread(lambda: None)
+                        await asyncio.sleep(0)
+                    self.assertEqual(active, limit)
+                finally:
+                    release.set()
                 await asyncio.gather(*tasks)
-            self.assertEqual(peak, 3)
+            self.assertEqual(peak, limit)
+            self.assertEqual(active, 0)
         asyncio.run(scenario())
 
     def test_decoded_bytes_and_charset(self):
