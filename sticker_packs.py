@@ -61,8 +61,8 @@ PER_USER_REQUESTS = 3              # per contact ...
 PER_USER_WINDOW = 600              # ... in this many seconds
 MAX_BUILDS_PER_HOUR = 20           # cache-miss builds strangers share (the owner and sub-admins are exempt)
 SET_VERIFY_TTL = 600               # a cached pack is revalidated with Telegram at most this often
-APP_FORMAT = 3                     # bump when the generated app changes; a cache entry of another format is a miss
-                                   # (1 = 2.41.0, no webxdc.js; 2 = 2.41.1; 3 = 2.42.0, pack.json and the bot-sent sticker)
+APP_FORMAT = 4                     # bump when the generated app changes; a cache entry of another format is a miss
+                                   # (1 = 2.41.0, no webxdc.js; 2 = 2.41.1; 3 = 2.42.0, pack.json and the bot-sent sticker; 4 = 2.42.1, 10 s wait)
 CACHE_TTL = 3 * 86400              # an unused cache entry is deleted after this (the minimum promised is 24 h)
 CACHE_MAX_BYTES = 300 * 1024 * 1024
 STICKER_MAX_BYTES = 1024 * 1024    # a single downloaded sticker (Telegram's own limit is 512 KB)
@@ -80,10 +80,11 @@ ICON_SIZE = 128
 SHRINK_DIM = 256                   # when the package is too big the stickers are re-encoded to this size
 XDC_OVERHEAD = 128 * 1024          # html, js, css, icon, manifest
 # The long tap asks the bot (a status update goes app -> relay -> bot, the Sticker message and the ack go back).
-# Chatmail delivery is normally 1-5 s per hop; 20 s covers two slow hops plus the bot's send slot, while a user who
-# taps and sees "Sending..." is not left waiting for a bot that is not in the chat for more than a few breaths.
+# Chatmail delivery is normally 1-5 s per hop (2.42.1: 20 s was far too long to stare at "Sending..." when the bot
+# cannot answer, e.g. the app was forwarded; the bot now also answers such a tap with an error at once, so this is only
+# the last resort for a bot that is not in the chat or is offline).
 # A fallback that fires too early only offers the user the picture draft as well (nothing is sent until they send it).
-ACK_TIMEOUT_MS = 20000
+ACK_TIMEOUT_MS = 10000
 TAP_PER_CHAT = 8                   # stickers the bot sends into one chat per TAP_WINDOW (any member can tap)
 TAP_WINDOW = 60
 TAP_GLOBAL = 40                    # ... over all chats

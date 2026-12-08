@@ -568,9 +568,15 @@ def handle_dc_webxdc_update(bot, accid, event):
     msg_id = getattr(event, "msg_id", None)
     serial = getattr(event, "status_update_serial", None)
     if isinstance(msg_id, bool) or not isinstance(msg_id, int) or isinstance(serial, bool) or not isinstance(serial, int) or serial < 1:
+        logger.info(f"Webxdc update event ignored: no usable msg_id/serial ({type(msg_id).__name__}, {type(serial).__name__})")
         return
-    if not _bot_module.main_loop or not _bot_module.main_loop.is_running() or not sticker_packs.allow_tap_event():
+    if not _bot_module.main_loop or not _bot_module.main_loop.is_running():
+        logger.info(f"Webxdc update event msg {msg_id} serial {serial} ignored: main loop not running")
         return
+    if not sticker_packs.allow_tap_event():
+        logger.info(f"Webxdc update event msg {msg_id} serial {serial} dropped: event rate limit")
+        return
+    logger.info(f"Webxdc update event: msg {msg_id} serial {serial}")
     asyncio.run_coroutine_threadsafe(_async_handle_sticker_tap(bot, accid, msg_id, serial), _bot_module.main_loop)
 
 
@@ -584,14 +590,20 @@ async def _async_handle_sticker_tap(bot, accid: int, msg_id: int, serial: int):
 
     Trusted: only the app message itself (sent by the bot, a sticker app of the cache). The update says nothing but
     a request id and an index. Per tap: one RPC for the update, one for the app message, one zip read, one send,
-    one ack, each off the event loop."""
+    one ack, each off the event loop.
+
+    2.42.1: every step logs one INFO line (ids only, never a name or a file), and a tap on a sticker app the bot did
+    not send (a forwarded copy) is answered with an error at once instead of being dropped, so the app falls back
+    to sendToChat in a second instead of after its timeout."""
     import bot as _bot_module
 
     async def answer(payload):
         try:
             await asyncio.to_thread(bot.rpc.send_webxdc_status_update, accid, msg_id, json.dumps({"payload": payload}), "")
         except Exception as e:
-            logger.debug(f"Sticker tap: could not answer on msg {msg_id}: {e}")
+            logger.warning(f"Sticker tap msg {msg_id}: could not send the {payload.get('k')} answer: {type(e).__name__}: {e}")
+            return False
+        return True
 
     tmp = rid = None
     try:
@@ -602,30 +614,42 @@ async def _async_handle_sticker_tap(bot, accid: int, msg_id: int, serial: int):
                 tap = sticker_packs.parse_tap(item.get("payload"))
                 break
         if tap is None:
+            logger.debug(f"Webxdc update msg {msg_id} serial {serial}: not a sticker request (ack, other app, junk)")
             return                      # acks (our own), other apps, junk
         rid, index, who = tap
+        logger.info(f"Sticker tap: msg {msg_id} serial {serial} request {rid} sticker #{index + 1}")
         msg = await asyncio.to_thread(bot.rpc.get_message, accid, msg_id)
-        if getattr(msg, "from_id", None) != 1 or getattr(msg, "viewtype", None) != "Webxdc" or not getattr(msg, "file", None):
-            return                      # not an app the bot sent itself (a forwarded copy, someone else's app)
+        if getattr(msg, "viewtype", None) != "Webxdc" or not getattr(msg, "file", None):
+            logger.info(f"Sticker tap {rid}: rejected, msg {msg_id} is not a webxdc message")
+            return
         ident = await asyncio.to_thread(sticker_packs.read_pack_identity, msg.file)
         if ident is None:
+            logger.info(f"Sticker tap {rid}: rejected, msg {msg_id} is not a sticker app of this bot's format")
             return                      # not a sticker app
         if not sticker_packs.first_request(msg_id, rid):
+            logger.info(f"Sticker tap {rid}: ignored, request already handled")
             return                      # delivered twice
+        if getattr(msg, "from_id", None) != 1:
+            # A forwarded copy or someone else's app: never serve it, but say so at once (the app then offers the picture).
+            logger.info(f"Sticker tap {rid}: rejected, msg {msg_id} in chat {msg.chat_id} was not sent by the bot (from_id {getattr(msg, 'from_id', None)}); answering err/foreign")
+            await answer({"k": "err", "id": rid, "r": "foreign"})
+            return
         if not sticker_packs.allow_tap(msg.chat_id):
-            logger.info(f"Sticker tap in chat {msg.chat_id}: rate limit")
+            logger.info(f"Sticker tap {rid} in chat {msg.chat_id}: rate limit")
             await answer({"k": "err", "id": rid, "r": "rate"})
             return
         tmp = await asyncio.to_thread(tempfile.mkdtemp, "tgb-sticker-")
         try:
             path = await asyncio.to_thread(sticker_packs.extract_sticker, _sticker_cache_root(), ident[0], ident[1], index, tmp)
         except sticker_packs.StickerPackError as e:
-            logger.info(f"Sticker tap {ident[0]}#{index}: {e}")
+            logger.info(f"Sticker tap {rid} {ident[0]}#{index}: {e}")
             await answer({"k": "err", "id": rid, "r": str(e)})
             return
         await _wait_for_global_dc_rate_limit()
         await asyncio.to_thread(_bot_module._dc_send_msg_with_stats, bot, accid, msg.chat_id, MsgData(file=path, viewtype=MessageViewtype.STICKER, override_sender_name=who or None))
-        await answer({"k": "ack", "id": rid})
+        logger.info(f"Sticker tap {rid}: sticker {ident[0]}#{index + 1} sent to chat {msg.chat_id}")
+        if await answer({"k": "ack", "id": rid}):
+            logger.info(f"Sticker tap {rid}: ack sent on msg {msg_id}")
     except Exception as e:
         logger.warning(f"Sticker tap on msg {msg_id} failed: {type(e).__name__}: {e}")
         if rid:
