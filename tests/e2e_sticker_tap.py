@@ -96,7 +96,7 @@ class TestStickerTapReal(unittest.TestCase):
         qr = cls.rpc.get_chat_securejoin_qr_code(cls.bot_acc, None)
         cls.user_chat = cls.rpc.secure_join(cls.user_acc, qr)
         cls.wait(lambda e: e[1] == cls.user_acc and e[2] == "SecurejoinJoinerProgress" and e[3].progress == 1000, "securejoin")
-        user_addr = cls.rpc.get_config(cls.user_acc, "configured_addr")
+        user_addr = cls.rpc.get_contact(cls.user_acc, 1).address      # contact 1 is the account itself
         cid = cls.rpc.lookup_contact_id_by_addr(cls.bot_acc, user_addr)
         cls.bot_chat = cls.rpc.create_chat_by_contact_id(cls.bot_acc, cid)
 
@@ -120,6 +120,7 @@ class TestStickerTapReal(unittest.TestCase):
             except queue.Empty:
                 continue
             if pred(e):
+                print(f"[e2e] {what}: ok after {time.monotonic() - end + (timeout or cls.TIMEOUT):.1f} s", file=sys.stderr, flush=True)
                 return e
         raise AssertionError(f"timed out waiting for {what}")
 
