@@ -209,7 +209,7 @@ def admin_key_contact_id(bot, accid):
         try:
             c = bot.rpc.get_contact(accid, cid)
             get_val = c.get if isinstance(c, dict) else (lambda k, d=None, _c=c: getattr(_c, k, d))
-            if (get_val("address") or "").strip().lower() != email or not get_val("is_key_contact", False):
+            if (get_val("address") or "").strip().lower() != email or not get_val("is_key_contact", True):
                 continue
             if admin_fp and admin_fp in (_get_contact_fingerprint(bot, accid, cid, c) or "").split(","):
                 return cid
