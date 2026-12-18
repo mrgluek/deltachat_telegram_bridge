@@ -60,7 +60,7 @@ from userbot import sync_userbot_channels, run_channel_catchup, _channel_workers
 
 logger = logging.getLogger("tg_dc_bridge")
 
-VERSION = "2.42.2"
+VERSION = "2.42.3"
 # Attachments over 64 KB are only downloaded for bridged groups (see dc_events)
 DOWNLOAD_LIMIT = 65536
 dc_cli = BotCli("tgbridge")
@@ -679,7 +679,7 @@ def _dc_contacts_by_name(bot, accid, query: str):
         try:
             c = bot.rpc.get_contact(accid, cid)
             get_val = c.get if isinstance(c, dict) else (lambda k, d=None, _c=c: getattr(_c, k, d))
-            if not get_val("is_key_contact", False):
+            if not get_val("is_key_contact", True):
                 continue
             fps = []
             for fp in (_bot_module._get_contact_fingerprint(bot, accid, cid, c) or "").split(","):
@@ -938,7 +938,7 @@ def _dc_contact_key_fingerprints(bot, accid, email: str):
         try:
             c = bot.rpc.get_contact(accid, cid)
             get_val = c.get if isinstance(c, dict) else (lambda k, d=None, _c=c: getattr(_c, k, d))
-            if (get_val("address") or "").strip().lower() != email or not get_val("is_key_contact", False):
+            if (get_val("address") or "").strip().lower() != email or not get_val("is_key_contact", True):
                 continue
             for fp in (_bot_module._get_contact_fingerprint(bot, accid, cid, c) or "").split(","):
                 fp = database._norm_fp(fp)
@@ -978,7 +978,7 @@ def _dc_vcard_key_fingerprints(bot, accid, path: str, cmd: str = "/subadminadd")
         try:
             c = bot.rpc.get_contact(accid, cid)
             cget = c.get if isinstance(c, dict) else (lambda k, d=None, _c=c: getattr(_c, k, d))
-            if (cget("address") or "").strip().lower() != email or not cget("is_key_contact", False):
+            if (cget("address") or "").strip().lower() != email or not cget("is_key_contact", True):
                 continue
             for fp in (_bot_module._get_contact_fingerprint(bot, accid, cid, c) or "").split(","):
                 fp = database._norm_fp(fp)

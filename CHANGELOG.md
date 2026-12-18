@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.42.3] - 2026-12-18
+
+### Fixed
+- **Compatibility with chatmail core 2.71, still on the 2.66 pin.** Core 2.71 removes `Contact.is_key_contact` (also `Message.show_padlock`, `is_encrypted` of the chat info, `ChatType.Mailinglist`). The bot read `is_key_contact` with the default `False`, so on 2.71 every contact would be skipped: `/subadminadd` by name or address, the fingerprint lookup of an address and of a contact card, and the admin contact choice would all find nobody (the admin notice then falls back to `lookup_contact_id_by_addr`, without the fingerprint preference). The default is now `True`: core 2.71 only has key contacts (address-only contacts are hidden and rejected), and on 2.66 the key is still present, so an address-only contact (`False`) is skipped as before. The bridge reads none of the other removed fields (checked with grep).
+
+### Tests
+- `tests/test_core_271_compat.py`: contacts as real `deltachat2` `AttrDict`s built from core-shaped JSON, with and without `isKeyContact` (True, False, absent), through the four lookups. The absent-key tests fail on 2.42.2.
+
+### Load
+- None: the default of a dict read in existing lookups; no timer, no new call.
+
 ## [2.42.2] - 2026-12-08
 
 ### Fixed
