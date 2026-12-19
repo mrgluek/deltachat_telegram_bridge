@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.42.4] - 2026-12-19
+
+### Changed
+- **Delta Chat Core 2.71.0**: `deltachat-rpc-server` is pinned to 2.71.0 (was 2.66.0); `requirements.in` and the hash-locked `requirements.txt` (recompiled with the documented `uv pip compile` command; only this package changed). 2.42.3 already made the bot work without `Contact.is_key_contact`, which 2.71 removes; the bridge reads none of the other removed fields (`show_padlock`, `is_encrypted`, `ChatType.Mailinglist`). Core 2.71 migrates old address-only contacts and unencrypted chats; back up the account directory before the first start on the new core (a rollback of the binary works at DB level, renamed chats stay renamed).
+- Checked on the real 2.71.0 wheel (hash-locked install, Python 3.12): all 626 unit tests pass, and `deltachat-rpc-server` starts, reports `v2.71.0` and creates an account over JSON-RPC.
+- Not changed: the Home Assistant add-on in its own repository still has its own core pin.
+
+### Load
+- None: a dependency pin; no code change.
+
 ## [2.42.3] - 2026-12-18
 
 ### Fixed
