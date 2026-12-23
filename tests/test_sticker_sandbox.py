@@ -26,13 +26,20 @@ LINUX = sys.platform.startswith("linux")
 @unittest.skipUnless(LINUX, "Landlock and seccomp are Linux")
 class TestConfinement(unittest.TestCase):
     def test_nothing_of_the_bot_is_reachable(self):
+        # this kernel; 1 and 3 (5.13, 6.2: no network rules, seccomp alone closes the sockets); 4 (6.8, the server)
+        for abi in (None, 1, 3, 4):
+            with self.subTest(landlock_abi=abi):
+                self.probe(abi)
+
+    def probe(self, abi):
         with tempfile.TemporaryDirectory() as d:
             secret = os.path.join(d, "bridge.db")
             with open(secret, "wb") as f:
                 f.write(b"secret")
             work = os.path.join(d, "box")
             os.mkdir(work)
-            out = subprocess.run([sys.executable, os.path.join(HERE, "sandbox_probe.py"), work, secret], capture_output=True, text=True)
+            command = [sys.executable, os.path.join(HERE, "sandbox_probe.py"), work, secret] + ([str(abi)] if abi else [])
+            out = subprocess.run(command, capture_output=True, text=True)
             self.assertEqual(out.returncode, 0, out.stderr[-2000:])
             result = json.loads(out.stdout)
             with open(secret, "rb") as f:
@@ -64,7 +71,9 @@ class TestSeccompProgram(unittest.TestCase):
         for machine, (_, nr) in worker._ARCH.items():
             with self.subTest(machine):
                 for name in worker._DENIED:
-                    self.assertEqual(self.verdict(machine, nr[name]), "deny", name)
+                    if name in nr:
+                        self.assertEqual(self.verdict(machine, nr[name]), "deny", name)
+                self.assertIn("truncate", nr)
                 self.assertEqual(self.verdict(machine, nr["tgkill"], arg=1000), "allow")
                 self.assertEqual(self.verdict(machine, nr["tgkill"], arg=1), "deny")
                 self.assertEqual(self.verdict(machine, nr["prlimit64"], arg=0), "allow")

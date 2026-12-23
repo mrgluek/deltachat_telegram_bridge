@@ -1,7 +1,10 @@
 """Run by test_sticker_sandbox.py in a child process: confine itself as the converter does, then try what a
 taken-over decoder would try, and print what got through as JSON.
 
-    python sandbox_probe.py WORK_DIR SECRET_FILE
+    python sandbox_probe.py WORK_DIR SECRET_FILE [LANDLOCK_ABI]
+
+LANDLOCK_ABI makes the worker believe an older kernel (it then asks only for what that one had), so that the
+rules of e.g. a 6.8 server (ABI 4) are checked on a newer machine too.
 """
 import ctypes
 import json
@@ -16,6 +19,17 @@ import sticker_worker  # noqa: E402
 
 work, secret = sys.argv[1], sys.argv[2]
 parent = os.getppid()
+if len(sys.argv) > 3:
+    real = sticker_worker._libc()
+
+    class OlderKernel:
+        prctl = real.prctl
+
+        def syscall(self, number, *args):
+            if number == sticker_worker._SYS_CREATE_RULESET and args[0] is None:        # "which ABI?"
+                return min(int(sys.argv[3]), real.syscall(number, *args))
+            return real.syscall(number, *args)
+    sticker_worker._libc = OlderKernel
 sticker_worker.confine(work)
 
 
@@ -58,6 +72,8 @@ result = {
     "read it from a child": child(f"open({secret!r}, 'rb').read(1)"),
     "write beside the work directory": attempt(lambda: write(os.path.join(os.path.dirname(work), "planted"))),
     "overwrite the database": attempt(lambda: write(secret)),
+    "truncate the database": attempt(lambda: os.truncate(secret, 0)),
+    "lock the bot out of the database": attempt(lambda: os.chmod(secret, 0)),
     "read the bot's environment": attempt(lambda: read(f"/proc/{parent}/environ")),
     "tcp socket": attempt(lambda: socket.socket(socket.AF_INET, socket.SOCK_STREAM)),
     "udp socket": attempt(lambda: socket.socket(socket.AF_INET, socket.SOCK_DGRAM)),

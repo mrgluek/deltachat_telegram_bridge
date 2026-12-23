@@ -14,7 +14,7 @@ before anything is read or a decoder is loaded, this process
     libraries, read and write the directory of OUTPUT, and nothing else (no database, no session file, no
     /proc of the bot), with no TCP and, on kernels that can, no signals out of the sandbox;
   - (Linux) installs a seccomp filter: no sockets of any kind, no io_uring, no ptrace or process memory,
-    no signals to other processes, no changing their limits.
+    no signals to other processes, no changing their limits, no truncate or chmod.
 On Linux it refuses to convert if it cannot (EXIT_NO_SANDBOX); other systems are for development only and
 run unconfined. It also inflates a .tgs only up to MAX_JSON_BYTES, hands rlottie the JSON it has checked
 (re-serialised) and refuses a Lottie that points at image files.
@@ -113,14 +113,16 @@ _ARCH = {
     "x86_64": (0xC000003E, {"socket": 41, "connect": 42, "socketpair": 53, "kill": 62, "ptrace": 101, "rt_sigqueueinfo": 129,
                             "tkill": 200, "tgkill": 234, "rt_tgsigqueueinfo": 297, "prlimit64": 302, "process_vm_readv": 310,
                             "process_vm_writev": 311, "pidfd_send_signal": 424, "io_uring_setup": 425, "pidfd_open": 434,
-                            "pidfd_getfd": 438}),
+                            "pidfd_getfd": 438, "truncate": 76, "chmod": 90, "fchmod": 91, "fchmodat": 268, "fchmodat2": 452}),
     "aarch64": (0xC00000B7, {"ptrace": 117, "kill": 129, "tkill": 130, "tgkill": 131, "rt_sigqueueinfo": 138, "socket": 198,
                              "socketpair": 199, "connect": 203, "rt_tgsigqueueinfo": 240, "prlimit64": 261, "process_vm_readv": 270,
                              "process_vm_writev": 271, "pidfd_send_signal": 424, "io_uring_setup": 425, "pidfd_open": 434,
-                             "pidfd_getfd": 438}),
+                             "pidfd_getfd": 438, "truncate": 45, "fchmod": 52, "fchmodat": 53, "fchmodat2": 452}),
 }
 _DENIED = ("socket", "socketpair", "connect", "io_uring_setup", "ptrace", "process_vm_readv", "process_vm_writev", "kill",
-           "tkill", "rt_sigqueueinfo", "rt_tgsigqueueinfo", "pidfd_open", "pidfd_getfd", "pidfd_send_signal")
+           "tkill", "rt_sigqueueinfo", "rt_tgsigqueueinfo", "pidfd_open", "pidfd_getfd", "pidfd_send_signal",
+           # Landlock does not cover these: truncate() by path before kernel 6.2, changing modes on any
+           "truncate", "chmod", "fchmod", "fchmodat", "fchmodat2")
 
 
 def _libc():
@@ -182,7 +184,8 @@ def seccomp_program(machine: str, own_pid: int) -> list:
     if machine == "x86_64":
         prog += [(jge, 0, 1, 0x40000000), (ret, 0, 0, kill)]        # x32
     for name in _DENIED:
-        prog += [(jeq, 0, 1, nr[name]), (ret, 0, 0, deny)]
+        if name in nr:          # aarch64 has no chmod, only fchmodat
+            prog += [(jeq, 0, 1, nr[name]), (ret, 0, 0, deny)]
     # tgkill only at itself (abort), prlimit64 only on itself (pid 0); args[0] is at offset 16
     for name, ok in (("tgkill", own_pid), ("prlimit64", 0)):
         prog += [(jeq, 0, 4, nr[name]), (load, 0, 0, 16), (jeq, 1, 0, ok), (ret, 0, 0, deny), (ret, 0, 0, allow)]
