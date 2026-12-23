@@ -95,7 +95,7 @@ async def _send_sticker_to_tg(tg_chat_id, dc_chat_id, msg_id, file_path, formatt
 
     # Map the sticker before the name line, so lookups (replies from DC,
     # edits) find the sticker first.
-    database.save_message_map(msg_id, dc_chat_id, sticker_msg.message_id, tg_chat_id)
+    database.save_message_map(msg_id, dc_chat_id, sticker_msg.message_id, tg_chat_id, from_dc=True)
     try:
         name_msg = await retry_async(
             _bot_module.tg_app.bot.send_message,
@@ -105,7 +105,7 @@ async def _send_sticker_to_tg(tg_chat_id, dc_chat_id, msg_id, file_path, formatt
         )
         # Map it too: a TG reply to the name line then quotes the sticker in
         # DC, and deleting the sticker in DC removes both messages.
-        database.save_message_map(msg_id, dc_chat_id, name_msg.message_id, tg_chat_id)
+        database.save_message_map(msg_id, dc_chat_id, name_msg.message_id, tg_chat_id, from_dc=True)
     except Exception as e:
         logger.warning(f"Sent sticker for DC msg {msg_id} but not the sender name line: {e}")
     return sticker_msg
@@ -186,7 +186,7 @@ async def _relay_to_tg(tg_chat_id, dc_chat_id, msg_id, file_path, formatted_msg,
             )
             
         if tg_msg:
-            database.save_message_map(msg_id, dc_chat_id, tg_msg.message_id, tg_chat_id)
+            database.save_message_map(msg_id, dc_chat_id, tg_msg.message_id, tg_chat_id, from_dc=True)
             logger.info(f"Relayed DC msg {msg_id} (DC chat {dc_chat_id}) to TG chat {_bot_module._get_tg_chat_desc(tg_chat_id)} (TG msg {tg_msg.message_id})")
     except Exception as e:
         logger.error(f"Failed to relay DC msg {msg_id} (DC chat {dc_chat_id}) to TG chat {_bot_module._get_tg_chat_desc(tg_chat_id)} after 3 retries: {e}")

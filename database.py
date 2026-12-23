@@ -298,6 +298,10 @@ def init_db():
                     cursor.execute("ALTER TABLE message_map ADD COLUMN content_hash TEXT")
             except Exception:
                 pass
+            # Migration: which side a mapped message was written on (1: Delta Chat). Rows from before
+            # the column count as written in Telegram.
+            if 'from_dc' not in [c[1] for c in cursor.execute("PRAGMA table_info(message_map)").fetchall()]:
+                cursor.execute("ALTER TABLE message_map ADD COLUMN from_dc INTEGER DEFAULT 0")
 
             # Transport statistics
             cursor.execute('''
@@ -627,15 +631,22 @@ def _normalize_tg_id_variants(val: int | str) -> tuple[int, int]:
     except (ValueError, TypeError):
         return 0, 0
 
-def save_message_map(dc_msg_id: int, dc_chat_id: int, tg_msg_id: int, tg_chat_id: int, content_hash: str | None = None):
-    """Save a mapping between a DC message and a TG message."""
+def save_message_map(dc_msg_id: int, dc_chat_id: int, tg_msg_id: int, tg_chat_id: int, content_hash: str | None = None,
+                     from_dc: bool = False):
+    """Save a mapping between a DC message and a TG message.
+
+    from_dc: the message was written in Delta Chat (the Telegram one is the bot's copy). Saving the
+    same mapping again (an edit) keeps the mark."""
     with _lock:
         conn = _connect()
         try:
             cursor = conn.cursor()
             cursor.execute(
-                "INSERT OR REPLACE INTO message_map (dc_msg_id, dc_chat_id, tg_msg_id, tg_chat_id, content_hash, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-                (dc_msg_id, dc_chat_id, tg_msg_id, tg_chat_id, content_hash, int(time.time()))
+                "INSERT OR REPLACE INTO message_map (dc_msg_id, dc_chat_id, tg_msg_id, tg_chat_id, content_hash, created_at, from_dc) "
+                "VALUES (?, ?, ?, ?, ?, ?, MAX(?, COALESCE((SELECT from_dc FROM message_map "
+                "WHERE dc_msg_id = ? AND dc_chat_id = ? AND tg_msg_id = ? AND tg_chat_id = ?), 0)))",
+                (dc_msg_id, dc_chat_id, tg_msg_id, tg_chat_id, content_hash, int(time.time()), int(from_dc),
+                 dc_msg_id, dc_chat_id, tg_msg_id, tg_chat_id)
             )
             conn.commit()
         except Exception as e:
@@ -711,7 +722,7 @@ def get_tg_mappings_by_dc_msg_id(dc_msg_id: int) -> list[tuple]:
         try:
             cursor = conn.cursor()
             cursor.execute(
-                "SELECT tg_msg_id, tg_chat_id, dc_chat_id, created_at FROM message_map WHERE dc_msg_id = ?",
+                "SELECT tg_msg_id, tg_chat_id, dc_chat_id, created_at, from_dc FROM message_map WHERE dc_msg_id = ?",
                 (dc_msg_id,)
             )
             rows = cursor.fetchall()
@@ -1058,6 +1069,35 @@ def get_channel_by_tg_username(username: str) -> dict | None:
         finally:
             conn.close()
 
+def get_unresolved_channel_by_username(username: str) -> dict | None:
+    """The channel row added by this @username whose numeric ID is not known yet, if any. Only such a
+    row is matched by name; once the ID is stored, posts are matched by the ID."""
+    ch = get_channel_by_tg_username(username)
+    return ch if ch and not ch.get('tg_channel_id') else None
+
+def sync_channel_username(tg_channel_id: int, username: str | None) -> bool:
+    """Make the stored @username of the channel with this numeric ID match Telegram (None: it has
+    none). A name another channel row still holds is taken from that row. True if changed."""
+    username = username.lower() if username else None
+    with _lock:
+        conn = _connect()
+        try:
+            cursor = conn.cursor()
+            v1, v2 = _normalize_tg_id_variants(tg_channel_id)
+            cursor.execute("SELECT id, tg_channel_username FROM channels WHERE tg_channel_id IN (?, ?)", (v1, v2))
+            row = cursor.fetchone()
+            if not row or row[1] == username:
+                return False
+            if username:
+                cursor.execute("UPDATE channels SET tg_channel_username = NULL WHERE tg_channel_username = ? "
+                               "AND id != ? AND tg_channel_id IS NOT NULL", (username, row[0]))
+            cursor.execute("UPDATE OR IGNORE channels SET tg_channel_username = ? WHERE id = ?", (username, row[0]))
+            changed = cursor.rowcount > 0
+            conn.commit()
+            return changed
+        finally:
+            conn.close()
+
 def get_channel_by_tg_id(tg_channel_id: int) -> dict | None:
     """Get a channel row by TG numeric channel ID."""
     with _lock:
@@ -1188,13 +1228,16 @@ def update_channel_invite_link(channel_id: int, invite_link: str):
         finally:
             conn.close()
 
-def get_dc_channel_chat_id(tg_channel_id: int) -> int | None:
-    """Get the DC broadcast chat ID for a TG channel."""
+def get_dc_channel_chat_id(tg_channel_id: int, exact: bool = False) -> int | None:
+    """Get the DC broadcast chat ID for a TG channel.
+
+    exact: match the stored ID as it is, without the -100 form of a positive one (a positive ID in a
+    live Telegram event is a user or a bot, never a channel)."""
     with _lock:
         conn = _connect()
         try:
             cursor = conn.cursor()
-            v1, v2 = _normalize_tg_id_variants(tg_channel_id)
+            v1, v2 = (tg_channel_id, tg_channel_id) if exact else _normalize_tg_id_variants(tg_channel_id)
             cursor.execute("SELECT dc_chat_id FROM channels WHERE tg_channel_id IN (?, ?)", (v1, v2))
             row = cursor.fetchone()
             return row[0] if row else None

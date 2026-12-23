@@ -21,7 +21,7 @@ import database
 import dc_fingerprint
 from deltachat2 import MsgData
 
-from caching import files_are_identical
+from caching import files_are_identical, _sync_channel_username
 from security import _wait_for_global_dc_rate_limit, PRIORITY_GROUP, allow_command_reply
 
 logger = logging.getLogger("tg_dc_bridge")
@@ -92,10 +92,13 @@ async def async_update_channels_dc(bot, accid, reply_chat_id, target_channel_id=
             tg_channel_id = ch['tg_channel_id']
             tg_username = ch.get('tg_channel_username')
             
-            if tg_username:
+            # By the numeric ID when it is known: the @username only names a row that has none yet
+            if tg_channel_id:
+                target_tg = tg_channel_id
+            elif tg_username:
                 target_tg = f"@{tg_username}" if not tg_username.startswith("@") else tg_username
             else:
-                target_tg = tg_channel_id
+                target_tg = None
 
             if not target_tg:
                 continue
@@ -109,6 +112,12 @@ async def async_update_channels_dc(bot, accid, reply_chat_id, target_channel_id=
                 try:
                     chat = await _bot_module.tg_app.bot.get_chat(target_tg)
                     new_title = chat.title
+                    username_now = getattr(chat, "username", False)   # False: not told, keep the stored one
+                    if tg_channel_id and username_now is not False:
+                        try:
+                            _sync_channel_username(tg_channel_id, username_now)
+                        except Exception as e:
+                            logger.warning(f"Could not update the stored @username of {tg_channel_id}: {e}")
                     if chat.photo:
                         avatar_path = _new_avatar_temp_path(avatar_tmps)
                         avatar_file = await chat.photo.get_big_file()

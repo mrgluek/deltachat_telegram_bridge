@@ -28,6 +28,7 @@ from security import (
     retry_async,
     is_text_filtered,
     _is_rate_limited,
+    send_rate_notice,
     _processed_tg_msgs,
     _wait_for_global_dc_rate_limit,
     track_dc_outgoing,
@@ -82,8 +83,11 @@ def try_buffer(update, rich_mode=None):
     album = _albums.get(key)
     if album is None:
         # The rate limit counts an album as one message, not one per item.
-        album = _albums[key] = {"items": [], "first": now, "last": now, "limited": _is_rate_limited(chat_id)}
+        sender_id = message.from_user.id if getattr(message, "from_user", None) else None
+        album = _albums[key] = {"items": [], "first": now, "last": now, "limited": _is_rate_limited(chat_id, sender_id)}
         asyncio.get_running_loop().create_task(_flush_when_quiet(key))
+        if album["limited"]:
+            asyncio.get_running_loop().create_task(send_rate_notice(message, chat_id, sender_id))
     album["last"] = now
     if album["limited"]:
         return ("skipped", "rate limit")

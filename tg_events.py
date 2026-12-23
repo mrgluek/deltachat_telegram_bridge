@@ -43,6 +43,7 @@ from security import (
     is_text_filtered,
     _mark_processed,
     _is_rate_limited,
+    send_rate_notice,
     _is_edit_debounced,
     _register_bot_initiated_delete,
     _consume_bot_initiated_delete,
@@ -64,6 +65,7 @@ from caching import (
     _is_media_group_processed,
     _update_cached_last_msg_id,
     _get_cached_dc_channel_chat_id,
+    _sync_channel_username,
     _get_cached_last_msg_id,
     _invalidate_dc_channel_cache,
     invalidate_channels_cache,
@@ -472,15 +474,16 @@ async def handle_tg_channel_post(update: Update, context: ContextTypes.DEFAULT_T
 
     if not dc_chat_id and tg_username:
         # First post — resolve username to numeric ID (for channels added by @username)
-        ch = database.get_channel_by_tg_username(tg_username)
+        ch = database.get_unresolved_channel_by_username(tg_username)
         if ch:
-            if not ch.get('tg_channel_id'):
-                database.update_channel_tg_id(tg_username, tg_channel_id)
-                _invalidate_dc_channel_cache(tg_channel_id)
+            database.update_channel_tg_id(tg_username, tg_channel_id)
+            _invalidate_dc_channel_cache(tg_channel_id)
             dc_chat_id = ch['dc_chat_id']
 
     if not dc_chat_id or not _bot_module.dc_bot_instance or not _bot_module.dc_accid:
         return
+
+    _sync_channel_username(tg_channel_id, tg_username)
 
     # De-duplication: check message_map directly
     existing_dc_msg_id = database.get_dc_msg_id(post.message_id, tg_channel_id, dc_chat_id)
@@ -807,7 +810,7 @@ async def handle_tg_edited_channel_post(update: Update, context: ContextTypes.DE
                 final_text = f"🛑 Live Location Ended\nFinal coordinates: https://maps.google.com/?q={lat},{lon}"
                 dc_chat_id = _get_cached_dc_channel_chat_id(tg_channel_id)
                 if not dc_chat_id and tg_username:
-                    ch = database.get_channel_by_tg_username(tg_username)
+                    ch = database.get_unresolved_channel_by_username(tg_username)
                     if ch:
                         dc_chat_id = ch['dc_chat_id']
                 if dc_chat_id and _bot_module.dc_bot_instance and _bot_module.dc_accid:
@@ -828,7 +831,7 @@ async def handle_tg_edited_channel_post(update: Update, context: ContextTypes.DE
     # Look up DC broadcast
     dc_chat_id = _get_cached_dc_channel_chat_id(tg_channel_id)
     if not dc_chat_id and tg_username:
-        ch = database.get_channel_by_tg_username(tg_username)
+        ch = database.get_unresolved_channel_by_username(tg_username)
         if ch:
             dc_chat_id = ch['dc_chat_id']
 
@@ -1078,8 +1081,10 @@ async def handle_tg_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     # Rate limit check
-    if _is_rate_limited(tg_chat_id):
+    sender_id = update.message.from_user.id if update.message.from_user else None
+    if _is_rate_limited(tg_chat_id, sender_id):
         group_watch.note_outcome(update, "skipped", "rate limit")
+        await send_rate_notice(update.message, tg_chat_id, sender_id)
         return
 
     sender = update.message.from_user

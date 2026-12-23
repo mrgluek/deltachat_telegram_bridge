@@ -783,6 +783,16 @@ async def db_cleanup_loop():
             await asyncio.sleep(60)
 
 
+def _entity_username(entity, stored: str | None = None) -> str | None:
+    """The entity's public @username now (the stored one if it is still among its active names), or None."""
+    names = [getattr(entity, 'username', None)]
+    names += [u.username for u in (getattr(entity, 'usernames', None) or []) if u.active]
+    names = [n.lower() for n in names if isinstance(n, str) and n]
+    if stored and stored.lower() in names:
+        return stored.lower()
+    return names[0] if names else None
+
+
 async def update_tg_channel_stats(channel_id: int, tg_peer):
     """Fetch real participant count and username from TG and save to DB."""
     if not (userbot_client and userbot_client.is_connected()):
@@ -791,10 +801,15 @@ async def update_tg_channel_stats(channel_id: int, tg_peer):
     try:
         from telethon.tl.functions.channels import GetFullChannelRequest
         from telethon.tl.functions.messages import GetFullChatRequest
-        from telethon.tl.types import Channel, Chat
+        from telethon.tl.types import Channel, Chat, User
         
         full = None
-        username = getattr(tg_peer, 'username', None)
+        # Follow a rename or a removed @username ("min" entities carry no reliable one)
+        if isinstance(tg_peer, (Channel, User)) and not getattr(tg_peer, 'min', False):
+            row = database.get_channel_by_id(channel_id)
+            if row and row.get('tg_channel_id') and database.sync_channel_username(
+                    row['tg_channel_id'], _entity_username(tg_peer, row.get('tg_channel_username'))):
+                invalidate_channels_cache()
         
         if isinstance(tg_peer, Channel):
              full = await asyncio.wait_for(userbot_client(GetFullChannelRequest(tg_peer)), timeout=15.0)
@@ -805,8 +820,7 @@ async def update_tg_channel_stats(channel_id: int, tg_peer):
         if full and hasattr(full, 'full_chat'):
             count = getattr(full.full_chat, 'participants_count', 0)
         
-        # Update both count and username (if we found one now)
-        database.update_channel_info(channel_id, participants_count=count, username=username)
+        database.update_channel_info(channel_id, participants_count=count)
         return count
     except Exception as e:
         logger.warning(f"Failed to fetch stats for TG peer: {e}")

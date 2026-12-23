@@ -794,7 +794,7 @@ async def tg_userbotjoin_command(update: Update, context: ContextTypes.DEFAULT_T
             if not matched_channel:
                 username = getattr(joined_entity, 'username', None)
                 if username:
-                    matched_channel = database.get_channel_by_tg_username(username)
+                    matched_channel = database.get_unresolved_channel_by_username(username)
 
             if matched_channel:
                 # Save the invite link for future syncs

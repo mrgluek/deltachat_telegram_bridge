@@ -5,6 +5,30 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.44.2] - 2026-12-23
+
+### Changed
+- Deletion sync from Delta Chat to Telegram covers messages written in Delta Chat. The bot's copy of a Telegram message that disappears in Delta Chat stays in Telegram. Messages relayed before this update count as written in Telegram. New column `message_map.from_dc`, added at the first start.
+- A channel is matched to its bridge by the numeric ID; the @username is used only for a row that has no ID yet. The stored @username follows the channel (rename, removal). A channel that was deleted and created anew under the same name has to be added again.
+- `/bridge` in Delta Chat by a sub-admin, or by a group creator when the bot has no owner, takes Telegram groups only; the bot asks Telegram what the ID is first. The owner is not limited.
+- One sender can use 20 of a chat's 30 relayed messages a minute. A message that is not relayed gets a ⛔ reaction in Delta Chat or a short reply in Telegram (once a minute per sender, at most 3 per chat).
+- Edits and reactions going to Telegram: once per message every 5 s, 20 calls per chat a minute. What comes earlier is sent later, with the latest state.
+- Sender names before Delta Chat messages in Telegram are one line of at most 64 characters; a name set on the message itself is shown as `~Name`.
+- Telegram login codes go to a Delta Chat admin only when the admin's key is bound (`/initadmin` or `set_admin.py --fingerprint`).
+- A live Telegram event with a user ID no longer matches a channel whose ID has the same digits.
+
+### Load
+- What runs how often: nothing new on a timer. A held edit or reaction is one entry in the existing timeout thread (at most 500 waiting); while the chat has no room, its wake-up costs no core request and no query. Channel posts: one database read per channel after a start, then one per new @username. Channel statistics (hourly per channel) read the channel row once more. `/bridge` by a non-owner: one `getChat`.
+- Before → after (Apple M4 Max, 200 channels, 10,000 mappings; **not** measured on the production host):
+
+  | | database calls | core RPCs | Telegram calls | CPU |
+  |---|---|---|---|---|
+  | 100 edits of one message | 600 → 11 | 201 → 4 | 100 → 1 now, 1 later | 8 → 1 ms |
+  | 100 reaction events on one message | 500 → 9 | 201 → 5 | 100 → 1 now, 1 later | 7 → 1 ms |
+  | deletion of a 10-item Telegram album | 31 → 2 | 71 → 1 | 10 → 0 | 1 → 0 ms |
+  | 200 posts of one channel | 802 → 803 | | 200 sends | 47 → 33 ms |
+  | 30,000 rate limit checks | 0 → 0 | | | 22 → 28 ms |
+
 ## [2.44.1] - 2026-12-23
 
 ### Changed

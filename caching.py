@@ -31,32 +31,48 @@ _CHANNELS_CACHE_TTL = 600.0  # 10 minutes
 
 
 def _get_cached_dc_channel_chat_id(tg_channel_id: int) -> int | None:
-    v1, v2 = database._normalize_tg_id_variants(tg_channel_id)
+    """The broadcast chat of the Telegram chat an event came from. Cached under the ID as given:
+    a positive ID (a user or a bot) matches only a row stored with exactly that ID."""
     with _tg_channel_dc_id_lock:
-        if v1 in _tg_channel_dc_id_cache:
-            return _tg_channel_dc_id_cache[v1]
-        if v2 in _tg_channel_dc_id_cache:
-            return _tg_channel_dc_id_cache[v2]
-    
-    dc_id = database.get_dc_channel_chat_id(tg_channel_id)
+        if tg_channel_id in _tg_channel_dc_id_cache:
+            return _tg_channel_dc_id_cache[tg_channel_id]
+
+    dc_id = database.get_dc_channel_chat_id(tg_channel_id, exact=tg_channel_id > 0)
     if dc_id:
         with _tg_channel_dc_id_lock:
-            _tg_channel_dc_id_cache[v1] = dc_id
-            _tg_channel_dc_id_cache[v2] = dc_id
+            _tg_channel_dc_id_cache[tg_channel_id] = dc_id
     return dc_id
+
+
+def _sync_channel_username(tg_channel_id: int, username: Optional[str]) -> None:
+    """Follow a rename of a bridged channel seen in an update. The database is read once per channel
+    and name: later posts with the same name cost nothing."""
+    username = username.lower() if username else None
+    with _tg_channel_dc_id_lock:
+        if tg_channel_id in _seen_channel_usernames and _seen_channel_usernames[tg_channel_id] == username:
+            return
+    if database.sync_channel_username(tg_channel_id, username):
+        logger.info(f"Channel {tg_channel_id}: stored @username updated")
+        invalidate_channels_cache()
+    with _tg_channel_dc_id_lock:
+        _seen_channel_usernames[tg_channel_id] = username
 
 
 def _invalidate_dc_channel_cache(tg_channel_id: Optional[int] = None):
     with _tg_channel_dc_id_lock:
         if tg_channel_id is None:
             _tg_channel_dc_id_cache.clear()
+            _seen_channel_usernames.clear()
         else:
-            v1, v2 = database._normalize_tg_id_variants(tg_channel_id)
-            _tg_channel_dc_id_cache.pop(v1, None)
-            _tg_channel_dc_id_cache.pop(v2, None)
+            for variant in database._normalize_tg_id_variants(tg_channel_id):
+                _tg_channel_dc_id_cache.pop(variant, None)
+                _seen_channel_usernames.pop(variant, None)
 
 
 _tg_channel_dc_id_cache: dict[int, int] = {}
+
+
+_seen_channel_usernames: dict[int, Optional[str]] = {}
 
 
 _tg_channel_dc_id_lock = threading.Lock()

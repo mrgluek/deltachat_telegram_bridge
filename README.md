@@ -7,7 +7,7 @@ Built using `deltabot-cli-py` and `python-telegram-bot` (`asyncio`).
 ## Key Features
 
 - **Bidirectional Group Bridging**: Sync messages between Telegram groups and Delta Chat groups.
-- **Bidirectional Deletion Sync**: Sync message deletions between both platforms with built-in safety guards.
+- **Bidirectional Deletion Sync**: Sync message deletions between both platforms with built-in safety guards. From Delta Chat to Telegram it covers messages written in Delta Chat.
 - **Bidirectional Edit Handling**: Edits are synced in-place in both directions. Telegram → Delta Chat edits are processed via the message editing protocol (with delete-and-resend fallback), and Delta Chat → Telegram edits are synced using Telegram's API for editing text and captions.
 - **Public Telegram Channels**: Bridge any public channel to a Delta Chat broadcast group.
 - **Rich Text & Advanced Formatting Support**: Full conversion of Telegram's rich text formatting (bold `**text**`, italic `*text*`, underline `__text__`, strikethrough `~text~`, spoiler `||text||`, inline code `` `code` ``, code blocks ```` ```lang\ncode\n``` ````, blockquotes `> text`, expandable blockquotes, hyperlinks `[text](url)`, and headers) into native Delta Chat Markdown.
@@ -299,9 +299,9 @@ The bot needs to be added to the Telegram group. When you bridge from Telegram, 
 - Notices to the owner that outsiders can trigger (the bot made admin of a channel, bulk deletion blocked) are limited to one per channel per hour and 6 an hour per kind; an outsider can use that limit up for an hour, and the owner then misses those notices until it resets.
 - A full userbot queue (500 events for one chat) drops new events; dropped new posts are fetched again by reconciliation, dropped edit and delete events are not recovered.
 - Files: the process runs with `umask 077`; at start the Telegram session, the databases and the core's account directory are set to owner-only (`DATA_DIR`, set by the compose file). Dependencies are pinned with hashes (`requirements.txt`, generated from `requirements.in`).
-- Messages are rate-limited to **30 messages per minute per chat** to prevent flooding.
+- Messages are rate-limited to **30 messages per minute per chat**, at most 20 of them from one sender, to prevent flooding. A message that is not relayed gets a ⛔ reaction (Delta Chat) or a short reply (Telegram), not more than once a minute per sender.\n- Edits and reactions from Delta Chat reach Telegram at most once per message every 5 s and 20 per chat a minute; the rest is sent later with the latest state.
 - **Global outgoing limit**: The bot enforces a global limit of **50 messages per minute** (one every 1.2 s, burst of 5; the relay allows 60) across all Delta Chat interactions to stay within chatmail server limits.
-- **Deletion Safety Guard**: To prevent accidental data loss, the bot limits automatic deletion sync to **5 messages per 60 seconds**. Bulk deletions are blocked and reported to the admin. Note: technical deletions (like replacing an old message during an edit fallback) are exempt from this limit.
+- **Deletion Safety Guard**: To prevent accidental data loss, the bot limits automatic deletion sync to **10 messages per 60 seconds**. Bulk deletions are blocked and reported to the admin. Note: technical deletions (like replacing an old message during an edit fallback) are exempt from this limit.
 - Sender names are HTML-escaped before being sent to Telegram to prevent injection.
 - Bot messages from both sides are filtered out to prevent echo loops.
 
@@ -390,7 +390,7 @@ Sub-admins **cannot** see or manage resources created by the owner or other sub-
 
 ### Delta Chat sub-admins
 
-A person can also be a sub-admin in **Delta Chat**, identified by their key fingerprint (no e-mail fallback). They can `/bridge <tg_group_id>` their own DC group (not one that already has a bridge: only the owner may add a second DC group to it), `/unbridge` bridges **they created**, add channels with `/channeladd`, remove only channels **they added** with `/channelremove`, and see only their own bridges and channels in `/stats` and `/channels` (private chat). They get no other admin commands. `/subadmins` lists them as `name …last-8-of-key (latest address)`.
+A person can also be a sub-admin in **Delta Chat**, identified by their key fingerprint (no e-mail fallback). They can `/bridge <tg_group_id>` their own DC group (Telegram groups only, and not one that already has a bridge: only the owner may add a second DC group to it), `/unbridge` bridges **they created**, add channels with `/channeladd`, remove only channels **they added** with `/channelremove`, and see only their own bridges and channels in `/stats` and `/channels` (private chat). They get no other admin commands. `/subadmins` lists them as `name …last-8-of-key (latest address)`.
 
 | Command | Description |
 |---------|-------------|

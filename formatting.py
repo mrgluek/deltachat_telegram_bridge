@@ -16,6 +16,7 @@ import logging
 import os
 import re
 import tempfile
+import unicodedata
 from dataclasses import dataclass, field
 from typing import NamedTuple, Optional
 
@@ -1721,3 +1722,20 @@ def parse_tg_target(raw) -> Optional[TgTarget]:
     if _TG_USERNAME_RE.match(name):
         return TgTarget("username", name)
     return None
+
+
+DC_SENDER_NAME_MAX = 64
+_BIDI_CONTROLS = frozenset("\u200e\u200f\u061c\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069")
+
+
+def dc_sender_label(name: str | None, overridden: bool = False) -> str:
+    """The name shown before a Delta Chat message in Telegram: one line, without control characters,
+    at most DC_SENDER_NAME_MAX characters. A name set on the message itself (instead of the sender's
+    profile name) is marked with "~", as Delta Chat does."""
+    chars = (" " if unicodedata.category(c) in ("Cc", "Zl", "Zp") else c for c in (name or "") if c not in _BIDI_CONTROLS)
+    label = " ".join("".join(chars).split()).lstrip("~ ")
+    if len(label) > DC_SENDER_NAME_MAX:
+        label = label[:DC_SENDER_NAME_MAX - 1].rstrip() + "…"
+    if not label:
+        return "Unknown"
+    return f"~{label}" if overridden else label

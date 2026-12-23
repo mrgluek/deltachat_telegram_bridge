@@ -166,12 +166,14 @@ class DialogIndex:
             if hit is None:
                 try:
                     for variant in database._normalize_tg_id_variants(tg_id):
+                        if variant > 0 and variant != tg_id:
+                            continue   # a positive ID is a user or a bot, not this channel
                         hit = self.by_id.get(variant)
                         if hit is not None:
                             break
                 except Exception:
                     pass
-        if hit is None and chan.get('tg_channel_username'):
+        if hit is None and not tg_id and chan.get('tg_channel_username'):
             key = self.by_username.get(chan['tg_channel_username'].lstrip('@').lower())
             hit = self.by_id.get(key) if key is not None else None
         return hit
@@ -260,6 +262,16 @@ async def _refresh_due_channel_stats(channels: list, index: Optional[DialogIndex
     return done
 
 
+def _is_same_peer(entity, tg_id: int) -> bool:
+    """Whether a resolved entity is the chat stored as tg_id (a channel row may hold the ID without -100)."""
+    try:
+        from telethon.utils import get_peer_id
+        marked = get_peer_id(entity)
+    except Exception:
+        return False
+    return marked == tg_id or (marked < 0 and tg_id in database._normalize_tg_id_variants(marked))
+
+
 async def _resolve_userbot_entity(tg_id: int | None = None, username: str | None = None, invite_link: str | None = None):
     """Robustly resolve a Telethon entity with fallbacks: numeric ID -> @username -> invite link."""
     import bot as _bot_module
@@ -282,6 +294,9 @@ async def _resolve_userbot_entity(tg_id: int | None = None, username: str | None
             await asyncio.sleep(1.0)
         except Exception:
             pass
+        if entity and tg_id and not _is_same_peer(entity, tg_id):
+            logger.warning(f"{target} is now a different chat than the bridged one (ID {tg_id}); not using it")
+            entity = None
 
     # 3. Fallback to invite link
     if not entity and invite_link and ("t.me/" in invite_link or "telegram.me/" in invite_link):
@@ -290,6 +305,8 @@ async def _resolve_userbot_entity(tg_id: int | None = None, username: str | None
             await asyncio.sleep(1.0)
         except Exception:
             pass
+        if entity and tg_id and not _is_same_peer(entity, tg_id):
+            entity = None
 
     return entity
 
@@ -851,7 +868,9 @@ def _is_bridged_userbot_chat(chat_id, event):
         ids = [row['tg_channel_id'] for row in channels if row.get('tg_channel_id')]
         _bridged_group_ids = {variant for row in database.get_all_bridges() for variant in database._normalize_tg_id_variants(row[1])}
         _bridged_chat_ids = {variant for chat in ids for variant in database._normalize_tg_id_variants(chat)}
-        _bridged_chat_usernames = {row['tg_channel_username'].lower() for row in channels if row.get('tg_channel_username')}
+        # by name only for rows whose numeric ID is not known yet
+        _bridged_chat_usernames = {row['tg_channel_username'].lower() for row in channels
+                                   if row.get('tg_channel_username') and not row.get('tg_channel_id')}
         _bridged_chats_expires = now + 5
     variants = database._normalize_tg_id_variants(chat_id)
     if any(variant in _bridged_group_ids for variant in variants):
@@ -1017,7 +1036,10 @@ async def _process_userbot_event_internal(event, is_edit=False):
                 logger.error(f"Failed to forward login code to TG admin: {e}")
         # Also send to DC admin
         admin_dc_email = database.get_config("admin_dc_email")
-        if admin_dc_email and _bot_module.dc_bot_instance and _bot_module.dc_accid:
+        if admin_dc_email and not database.get_admin_fingerprint():
+            logger.warning("Login code not sent to Delta Chat: the admin's key is not bound yet. Send /initadmin to the bot "
+                           "or set the fingerprint with set_admin.py --fingerprint.")
+        elif admin_dc_email and _bot_module.dc_bot_instance and _bot_module.dc_accid:
             dc_code_text = f"🔐 Login code for technical account:\n\n{msg.text}"
             threading.Thread(target=_send_admin_dc_message_bg, args=(dc_code_text,), daemon=True).start()
         return  # Don't process further
@@ -1034,7 +1056,7 @@ async def _process_userbot_event_internal(event, is_edit=False):
     # API handler drop it as a "duplicate update".
     if not _get_cached_dc_channel_chat_id(tg_channel_id) and not (
             getattr(msg.chat, 'username', None)
-            and database.get_channel_by_tg_username(msg.chat.username)):
+            and database.get_unresolved_channel_by_username(msg.chat.username)):
         return
     event_key = f"edit_{_get_content_hash(msg)}" if is_edit else "new"
     if _mark_processed(tg_channel_id, msg.id, event_key):
@@ -1057,11 +1079,11 @@ async def _process_userbot_event_internal(event, is_edit=False):
     # Check database
     dc_chat_id = _get_cached_dc_channel_chat_id(tg_channel_id)
 
-    # Fallback: if not found by ID, try finding by username (useful if added via Bot API without ID)
+    # A row added by @username whose numeric ID is not stored yet
     if not dc_chat_id:
         chat_username = getattr(msg.chat, 'username', None)
         if chat_username:
-            chan_data = database.get_channel_by_tg_username(chat_username)
+            chan_data = database.get_unresolved_channel_by_username(chat_username)
             if chan_data:
                 dc_chat_id = chan_data['dc_chat_id']
                 logger.info(f"USERBOT: Found matching channel by username @{chat_username}. Updating numeric ID to {tg_channel_id}...")

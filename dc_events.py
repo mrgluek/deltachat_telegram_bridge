@@ -42,11 +42,11 @@ import sticker_packs
 from deltachat2 import MessageViewtype, MsgData, SystemMessageType
 from telegram import ReactionTypeEmoji
 
-from formatting import TelegramRichPost, get_dc_help_text, _truncate, _format_telegram_entities
+from formatting import TelegramRichPost, get_dc_help_text, _truncate, _format_telegram_entities, dc_sender_label
 from caching import _get_content_hash
 from media import _extract_telethon_rich_message, _with_rich_post_inputs
 from dc_helpers import async_update_channels_dc, _get_tg_chat_desc, _dc_reply_with_stats, _parse_chat_info_is_private, reply_context, is_privileged_sender, cached_privilege
-from security import allow_command_reply, _rate_limit_exceeded, allow_command as security_allow_command, owner_notice_allowed, filtered_sender_fp, _wait_for_global_dc_rate_limit, _is_rate_limited, DC_FALLBACK_PATTERN, _consume_bot_initiated_delete, _is_deletion_rate_limited, DELETE_SYNC_MAX, DELETE_SYNC_WINDOW
+from security import allow_command_reply, _rate_limit_exceeded, allow_command as security_allow_command, owner_notice_allowed, filtered_sender_fp, _wait_for_global_dc_rate_limit, _is_rate_limited, DC_FALLBACK_PATTERN, _consume_bot_initiated_delete, _is_deletion_rate_limited, DELETE_SYNC_MAX, DELETE_SYNC_WINDOW, rate_notice_due, sync_delay, sync_room_in, sync_held, hold_sync, release_sync
 from relay import async_relay_to_tg, _delete_tg_message
 
 logger = logging.getLogger("tg_dc_bridge")
@@ -1104,7 +1104,8 @@ def _handle_dc_message(bot, accid, event):
         return
 
     # Rate limit check
-    if _is_rate_limited(dc_chat_id):
+    if _is_rate_limited(dc_chat_id, from_id):
+        _notify_not_relayed(bot, accid, dc_chat_id, from_id, msg.id)
         return
 
     # The attachment of a message we were waiting for has arrived (the core reports a completed
@@ -1112,6 +1113,30 @@ def _handle_dc_message(bot, accid, event):
     database.pop_pending_download(msg.id)
 
     relay_dc_message_to_tg(bot, accid, msg, tg_chats)
+
+
+def _notify_not_relayed(bot, accid, dc_chat_id: int, from_id: int, msg_id: int):
+    """A message over the rate limit gets a ⛔ reaction (not every message of a flood)."""
+    if rate_notice_due(dc_chat_id, from_id):
+        logger.warning(f"DC→TG: rate limit reached in DC chat {dc_chat_id}; msg {msg_id} is not relayed")
+        _react(bot, accid, msg_id, "⛔")
+
+
+def _run_held_sync(kind: str, chat_id: int, msg_id: int, handler, bot, accid, event):
+    wait = sync_room_in(chat_id)
+    if wait:   # others took the chat's allowance first: wait on, without asking the core anything
+        _timeouts.schedule(wait, _run_held_sync, kind, chat_id, msg_id, handler, bot, accid, event)
+        return
+    release_sync(kind, msg_id)
+    handler(bot, accid, event)
+
+
+def _sync_later(delay: float, kind: str, chat_id: int, msg_id: int, handler, bot, accid, event):
+    """Run an edit or reaction handler again when its turn comes; it then reads the latest state."""
+    if hold_sync(kind, msg_id):
+        _timeouts.schedule(delay, _run_held_sync, kind, chat_id, msg_id, handler, bot, accid, event)
+    else:
+        logger.warning(f"DC→TG: too many messages wait to be synced; {kind} of msg {msg_id} in DC chat {chat_id} is not sent")
 
 
 def relay_dc_message_to_tg(bot, accid, msg, tg_chats, note: str = None):
@@ -1122,7 +1147,8 @@ def relay_dc_message_to_tg(bot, accid, msg, tg_chats, note: str = None):
 
     try:
         sender_contact = bot.rpc.get_contact(accid, msg.from_id)
-        sender_name = msg.override_sender_name or sender_contact.display_name or sender_contact.address
+        sender_name = dc_sender_label(msg.override_sender_name or sender_contact.display_name or sender_contact.address,
+                                      overridden=bool(msg.override_sender_name))
     except Exception:
         sender_name = "Unknown"
 
@@ -1242,7 +1268,8 @@ def handle_pre_message(bot, accid, msg_id: int, msg=None) -> bool:
     if database.get_tg_chats(msg.chat_id):
         if filtered_sender_fp(bot, accid, msg.from_id):
             return  # a filtered sender (/filterbot): do not even fetch the attachment
-        if _rate_limit_exceeded(msg.chat_id):
+        if _rate_limit_exceeded(msg.chat_id, msg.from_id):
+            _notify_not_relayed(bot, accid, msg.chat_id, msg.from_id, msg_id)
             return True  # handle_dc_message would drop it for the chat's rate limit: do not fetch the attachment
         request_attachment_download(bot, accid, msg_id, msg.chat_id)
     else:
@@ -1371,6 +1398,10 @@ def handle_dc_message_changed(bot, accid, event):
     if not msg_id or not chat_id:
         return
 
+    # An edit of this message already waits for its turn and will read the latest text
+    if sync_held("edit", msg_id):
+        return
+
     # The attachment of a bridged message we are waiting for (its download state changed)
     if database.is_pending_download(msg_id):
         resolve_pending_download(bot, accid, msg_id)
@@ -1415,7 +1446,8 @@ def handle_dc_message_changed(bot, accid, event):
     # Check if the content changed
     new_hash = _get_content_hash(msg)
 
-    # We will build and dispatch edits for each mapped Telegram chat
+    # The Telegram messages that need this edit
+    targets = []
     for mapping in mappings:
         tg_msg_id, tg_chat_id, dc_chat_id, created_at, old_hash = mapping
 
@@ -1432,10 +1464,24 @@ def handle_dc_message_changed(bot, accid, event):
         if old_hash and old_hash == new_hash:
             continue
 
+        targets.append(mapping)
+
+    if not targets:
+        return
+
+    # Too early: hold it back (before the new hash is saved, so that it is still sent)
+    delay = sync_delay("edit", targets[0][2], msg_id, cost=len(targets))
+    if delay:
+        _sync_later(delay, "edit", targets[0][2], msg_id, handle_dc_message_changed, bot, accid, event)
+        return
+
+    # We will build and dispatch edits for each mapped Telegram chat
+    for tg_msg_id, tg_chat_id, dc_chat_id, created_at, old_hash in targets:
         # Re-build format of message
         try:
             sender_contact = bot.rpc.get_contact(accid, msg.from_id)
-            sender_name = msg.override_sender_name or sender_contact.display_name or sender_contact.address
+            sender_name = dc_sender_label(msg.override_sender_name or sender_contact.display_name or sender_contact.address,
+                                          overridden=bool(msg.override_sender_name))
         except Exception:
             sender_name = "Unknown"
 
@@ -1517,8 +1563,9 @@ def handle_dc_msg_deleted(bot, accid, event):
         except ValueError:
             delete_after_seconds = 604800
 
+        current = []
         for mapping in tg_mappings:
-            tg_msg_id, tg_chat_id, dc_chat_id = mapping[0], mapping[1], mapping[2]
+            tg_msg_id, tg_chat_id = mapping[0], mapping[1]
             created_at = mapping[3] if len(mapping) > 3 else None
 
             # If the mapping has a timestamp, check if its age is close to or exceeds
@@ -1532,9 +1579,20 @@ def handle_dc_msg_deleted(bot, accid, event):
                         f"Message age ({int(age)}s) is close to/exceeds retention threshold ({delete_after_seconds}s)."
                     )
                     continue
+            current.append(mapping)
+        if not current:
+            return
 
-            # Clean up the mapping immediately to prevent echo loops
-            database.delete_message_map_entry_by_dc(msg_id, None)
+        # Clean up the mapping immediately to prevent echo loops
+        database.delete_message_map_entry_by_dc(msg_id, None)
+
+        for mapping in current:
+            tg_msg_id, tg_chat_id, dc_chat_id = mapping[0], mapping[1], mapping[2]
+
+            # Only what was written in Delta Chat is deleted in Telegram. The bot's copy of a
+            # Telegram message disappears from Delta Chat on its own (a timer, the clean-up).
+            if not (len(mapping) > 4 and mapping[4]):
+                continue
 
             # 1. Verify if the bridge is still active
             # For channels:
@@ -1618,8 +1676,8 @@ def handle_dc_reaction(bot, accid, event):
             return
 
         msg_id = getattr(event, 'msg_id', None)
-        if not msg_id:
-            return
+        if not msg_id or sync_held("reaction", msg_id):
+            return   # a sync already waits for its turn and will read the latest reactions
 
         dc_chat_id = bot.rpc.get_message(accid, msg_id).chat_id
         
@@ -1642,16 +1700,32 @@ def handle_dc_reaction(bot, accid, event):
         else:
             bot.logger.info(f"No reactions found for DC msg {msg_id}")
                 
+        # Verify if bridge is still active (one lookup per pair of chats, however many messages)
+        pairs = {}
+        targets = []
         for mapping in tg_mappings:
             tg_msg_id, tg_chat_id, dc_chat_id = mapping[0], mapping[1], mapping[2]
-            # Verify if bridge is still active
-            is_channel = database.get_channel_by_dc_chat_id(int(dc_chat_id)) or database.get_channel_by_tg_id(int(tg_chat_id))
-            is_group = int(tg_chat_id) in database.get_tg_chats(int(dc_chat_id))
+            pair = (int(dc_chat_id), int(tg_chat_id))
+            if pair not in pairs:
+                is_channel = database.get_channel_by_dc_chat_id(pair[0]) or database.get_channel_by_tg_id(pair[1])
+                is_group = pair[1] in database.get_tg_chats(pair[0])
+                pairs[pair] = (is_channel, is_group)
+            is_channel, is_group = pairs[pair]
             
             if not is_channel and not is_group:
                 logger.info(f"Skipping DC→TG reaction sync: bridge for DC chat {dc_chat_id} to TG {_get_tg_chat_desc(tg_chat_id)} no longer exists.")
                 continue
+            targets.append((tg_msg_id, tg_chat_id, dc_chat_id, is_channel))
 
+        # Only what goes to Telegram waits for its turn; channel reactions are just counted
+        group_targets = sum(1 for t in targets if not t[3])
+        if group_targets:
+            delay = sync_delay("reaction", dc_chat_id, msg_id, cost=group_targets)
+            if delay:
+                _sync_later(delay, "reaction", dc_chat_id, msg_id, handle_dc_reaction, bot, accid, event)
+                return
+
+        for tg_msg_id, tg_chat_id, dc_chat_id, is_channel in targets:
             try:
                 if is_channel:
                     # Channels and bridged bots are one-way broadcast feeds.

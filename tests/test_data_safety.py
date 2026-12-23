@@ -178,7 +178,7 @@ class DataSafetyTest(unittest.TestCase):
         database.init_db()
         with contextlib.closing(sqlite3.connect(database.DB_PATH)) as conn:
             self.assertEqual(conn.execute('SELECT * FROM message_map').fetchall(),
-                             [(1, 10, 2, -100, None, 0)])
+                             [(1, 10, 2, -100, None, 0, 0)])
             pk = [c[1] for c in conn.execute('PRAGMA table_info(message_map)') if c[5]]
             self.assertIn('tg_msg_id', pk)
 

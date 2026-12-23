@@ -330,8 +330,9 @@ class TestUserbotQueues(DbTest):
     def test_bridged_channel_group_and_username_allocate_workers(self):
         database.add_channel_by_id(-100876544, 10, username='channel')
         database.add_bridge(11, -100876545)
+        database.add_channel('by_name_only', 12)   # no numeric ID stored yet: matched by name
         async def scenario():
-            for chat_id, username in ((-100876544, None), (-100876545, None), (-100876546, 'channel')):
+            for chat_id, username in ((-100876544, None), (-100876545, None), (-100876546, 'by_name_only')):
                 event = NS(message=NS(id=1, chat=NS(username=username)))
                 with patch.object(userbot, '_process_userbot_event_internal', AsyncMock()):
                     await userbot._queue_userbot_event(chat_id, 'new', event)

@@ -37,6 +37,7 @@ from typing import Optional
 import database
 import dc_fingerprint
 from deltachat2 import EventType, MsgData, SystemMessageType, events
+from telegram.error import BadRequest, Forbidden
 from deltabot_cli import BotCli
 
 try:
@@ -60,7 +61,7 @@ from userbot import sync_userbot_channels, run_channel_catchup, _channel_workers
 
 logger = logging.getLogger("tg_dc_bridge")
 
-VERSION = "2.44.1"
+VERSION = "2.44.2"
 # Attachments over 64 KB are only downloaded for bridged groups (see dc_events)
 DOWNLOAD_LIMIT = 65536
 dc_cli = BotCli("tgbridge")
@@ -102,6 +103,9 @@ def _install_command_rate_limit(cli) -> None:
 
 
 _install_command_rate_limit(dc_cli)
+
+
+_bridge_add_lock = threading.Lock()
 
 
 RELAY_SELECTION_NOTE = (
@@ -863,15 +867,56 @@ def bridge_command(bot, accid, event):
         _dc_reply_with_stats(bot, accid, chat_id, MsgData(text="❌ You must provide the Telegram chat ID. Example: /bridge -123456789"))
         return
 
-    # Only the owner may add a second Delta Chat group to a Telegram group that is already bridged
-    if not is_owner_caller and database.get_dc_chats(tg_chat_id):
-        _dc_reply_with_stats(bot, accid, chat_id, MsgData(text="❌ That Telegram group is already bridged. Ask the bot owner to add another Delta Chat group to it."))
+    def reply(text):
+        _dc_reply_with_stats(bot, accid, chat_id, MsgData(text=text))
+
+    def add():
+        with _bridge_add_lock:   # two /bridge answers may arrive at once
+            # Only the owner may add a second Delta Chat group to a Telegram group that is already bridged
+            taken = not is_owner_caller and bool(database.get_dc_chats(tg_chat_id))
+            added = not taken and database.add_bridge(chat_id, tg_chat_id, created_by_dc_fp=creator_fp)
+        if taken:
+            reply("❌ That Telegram group is already bridged. Ask the bot owner to add another Delta Chat group to it.")
+        elif added:
+            reply(f"✔️ Bridged with Telegram group {tg_chat_id}.")
+        else:
+            reply("❌ This chat is already bridged.")
+
+    if is_owner_caller:
+        add()
         return
 
-    if database.add_bridge(chat_id, tg_chat_id, created_by_dc_fp=creator_fp):
-        _dc_reply_with_stats(bot, accid, chat_id, MsgData(text=f"✔️ Bridged with Telegram group {tg_chat_id}."))
-    else:
-        _dc_reply_with_stats(bot, accid, chat_id, MsgData(text="❌ This chat is already bridged."))
+    # Anyone but the owner bridges groups only: channels are read-only feeds, managed with /channeladd
+    not_a_group = "❌ /bridge works with Telegram groups only. Use /channeladd for a channel."
+    if database.get_channel_by_tg_id(tg_chat_id):
+        reply(not_a_group)
+        return
+    loop = _bot_module.main_loop
+    if not (_bot_module.tg_app and loop and loop.is_running()):
+        add()
+        return
+
+    # Ask Telegram what the ID is, on the main loop: this thread must not wait for the network
+    def answer(chat_type):
+        with reply_context(bot, accid, msg.from_id):
+            if chat_type is None:
+                reply("❌ Could not check that chat in Telegram. Try again later.")
+            elif chat_type in ("channel", "private"):
+                reply(not_a_group)
+            else:
+                add()
+
+    async def check_and_add():
+        try:
+            chat_type = (await asyncio.wait_for(_bot_module.tg_app.bot.get_chat(tg_chat_id), timeout=15.0)).type
+        except (BadRequest, Forbidden):
+            chat_type = "unknown"   # the bot is not in that chat, so nothing can be posted there yet
+        except Exception as e:
+            logger.warning(f"/bridge: could not check TG chat {tg_chat_id}: {e}")
+            chat_type = None
+        await asyncio.to_thread(answer, chat_type)
+
+    asyncio.run_coroutine_threadsafe(check_and_add(), loop)
 
 
 @dc_cli.on(events.NewMessage(command="/unbridge"))
@@ -1269,7 +1314,7 @@ def dc_userbotjoin_command(bot, accid, event):
                 if not matched_channel:
                     username = getattr(joined_entity, 'username', None)
                     if username:
-                        matched_channel = database.get_channel_by_tg_username(username)
+                        matched_channel = database.get_unresolved_channel_by_username(username)
 
                 if matched_channel:
                     database.update_channel_invite_link(matched_channel['id'], link)
