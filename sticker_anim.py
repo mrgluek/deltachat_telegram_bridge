@@ -348,24 +348,25 @@ async def relay_file(src: str, key: str) -> Optional[str]:
         return None
 
 
-async def shrink(data: bytes) -> Optional[bytes]:
-    """An animated sticker of ours re-encoded smaller (for a pack over the attachment limit), or None."""
+async def shrink(data: bytes, max_bytes: int) -> Optional[bytes]:
+    """An animated sticker of ours re-encoded to max_bytes, or as near as the ladder gets (for a pack over its
+    size limit), or None. Waits for a slot like any pack sticker."""
     st = _state()
-    with tempfile.TemporaryDirectory(prefix="tgb-shrink-") as work:
-        src, out = os.path.join(work, "in"), os.path.join(work, "out.webp")
+    await st.slots.acquire(PRIORITY_PACK)
+    try:
+        with tempfile.TemporaryDirectory(prefix="tgb-shrink-") as work:
+            src, out = os.path.join(work, "in"), os.path.join(work, "out.webp")
 
-        def write():
-            with open(src, "wb") as f:
-                f.write(data)
+            def write():
+                with open(src, "wb") as f:
+                    f.write(data)
 
-        def read():
-            with open(out, "rb") as f:
-                return f.read()
+            def read():
+                with open(out, "rb") as f:
+                    return f.read()
 
-        await asyncio.to_thread(write)
-        await st.slots.acquire(PRIORITY_PACK)
-        try:
-            code = await run_worker("webp", src, out)
-        finally:
-            st.slots.release()
-        return await asyncio.to_thread(read) if code == 0 else None
+            await asyncio.to_thread(write)
+            code = await run_worker("webp", src, out, max_bytes)
+            return await asyncio.to_thread(read) if code == 0 else None
+    finally:
+        st.slots.release()

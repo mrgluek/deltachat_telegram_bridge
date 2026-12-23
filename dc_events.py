@@ -465,6 +465,30 @@ async def _async_handle_direct_tg_post(bot, accid: int, dc_chat_id: int, usernam
 
 
 STICKER_STATUS_INTERVAL = 60.0   # a long conversion shows "(done/total)" after this long, then refreshes at this rate
+PACK_DELIVERY_WAIT = 600.0       # how long the sent pack is watched for "delivered" or "failed"
+PACK_DELIVERY_POLL_MAX = 15.0    # the pauses between looks grow from 1 s to this: about 45 RPCs at the very most
+_DC_OUT_FAILED, _DC_OUT_DELIVERED = 24, 26      # core message states (26 and above: it left for the server)
+
+
+async def _pack_delivery(bot, accid: int, msg_id: int) -> str:
+    """"delivered", "failed" or "pending": what became of a sent message. send_msg only queues; a relay that
+    refuses the size is answered later, or never (the core retries), so nothing is a success before "delivered"."""
+    deadline = time.monotonic() + PACK_DELIVERY_WAIT
+    pause = 1.0
+    while True:
+        try:
+            state = (await asyncio.to_thread(bot.rpc.get_message, accid, msg_id)).state
+        except Exception as e:
+            logger.debug(f"Could not read the state of msg {msg_id}: {type(e).__name__}")
+            state = None
+        if state == _DC_OUT_FAILED:
+            return "failed"
+        if isinstance(state, int) and state >= _DC_OUT_DELIVERED:
+            return "delivered"
+        if time.monotonic() >= deadline:
+            return "pending"
+        await asyncio.sleep(pause)
+        pause = min(pause * 2, PACK_DELIVERY_POLL_MAX)
 
 
 def _sticker_caption(res) -> str:
@@ -507,7 +531,7 @@ async def _async_handle_sticker_pack(bot, accid: int, dc_chat_id: int, name: str
             return
         root = _sticker_cache_root()
         try:
-            job, cached = sticker_packs.start_pack_job(client, name, root, privileged=privileged, max_bytes=_bot_module.MAX_ATTACHMENT_SIZE)
+            job, cached = sticker_packs.start_pack_job(client, name, root, privileged=privileged, max_bytes=_bot_module.MAX_STICKER_PACK_SIZE)
         except sticker_packs.StickerPackError as e:
             await areact(bot, accid, dc_msg_id, "⛔")
             await tell(f"⛔ {e}")
@@ -534,9 +558,20 @@ async def _async_handle_sticker_pack(bot, accid: int, dc_chat_id: int, name: str
             res = job.task.result()   # raises what the job raised
         if not res or not os.path.isfile(res.path):
             raise sticker_packs.StickerPackError("The sticker app is gone from the cache; send the link again.")
-        await _send_preview_reply(bot, accid, dc_chat_id, MsgData(text=_sticker_caption(res), file=res.path))
-        logger.info(f"Sticker pack {name}: delivered {res.count}/{res.total} stickers ({'cache' if res.from_cache else 'built'})")
-        await areact(bot, accid, dc_msg_id, "☑️")
+        size = os.path.getsize(res.path)
+        sent_id = await _send_preview_reply(bot, accid, dc_chat_id, MsgData(text=_sticker_caption(res), file=res.path))
+        outcome = await _pack_delivery(bot, accid, sent_id) if isinstance(sent_id, int) else "delivered"
+        described = f"{res.count}/{res.total} stickers, {size / 1048576:.1f} MB, {'cache' if res.from_cache else 'built'}"
+        if outcome == "delivered":
+            logger.info(f"Sticker pack {name}: delivered {described}")
+            await areact(bot, accid, dc_msg_id, "☑️")
+        elif outcome == "failed":
+            logger.warning(f"Sticker pack {name}: msg {sent_id} could not be sent ({described}); a mail server may not accept a message of this size (MAX_STICKER_PACK_SIZE_MB)")
+            await areact(bot, accid, dc_msg_id, "❌")
+            await tell(f"❌ The sticker pack was not sent: the mail server did not accept it ({size / 1048576:.0f} MB). The bot's owner can lower MAX_STICKER_PACK_SIZE_MB.")
+        else:
+            logger.warning(f"Sticker pack {name}: msg {sent_id} still not sent after {PACK_DELIVERY_WAIT:.0f} s ({described})")
+            await tell(f"⏳ The mail server has not accepted the sticker pack ({size / 1048576:.0f} MB) yet; it may be too large for it.")
     except _PreviewBudgetExceeded:
         await areact(bot, accid, dc_msg_id, "⛔")
         await tell("⛔ The daily limit for files sent to strangers is used up; try again tomorrow.")

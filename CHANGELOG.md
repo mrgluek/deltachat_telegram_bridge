@@ -12,9 +12,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `sticker_worker.py` (converter, one process per sticker: memory, CPU, output and wall-clock limits, lower priority, empty environment, `.tgs` inflated to 4 MB at most, no image assets, ffmpeg restricted to the Matroska reader and the VP9 decoder) and `sticker_anim.py` (2 slots for the whole bot, relayed stickers first, one conversion per sticker id, cache in `data/cache/sticker-anim/`: 30 days, 200 MB, failures remembered for a day).
 - Dependencies, hash-locked: `rlottie-python==1.3.8` (LGPL-2.1; rlottie is MIT) and `imageio-ffmpeg==0.8.2` (an ffmpeg 9.0 binary, GPL-3, run as a separate program; libvpx 1.17.0). Image: 258 MB -> 387 MB unpacked (+129 MB; ffmpeg 125 MB, rlottie 3 MB). The Home Assistant add-on installs `requirements.txt` and needs no change of its own.
 - `STICKER_ANIMATION=0` switches the conversion off.
+- `MAX_STICKER_PACK_SIZE_MB` (default 20): the size limit of a sticker pack app, separate from `MAX_ATTACHMENT_SIZE_MB` (other attachments are not affected; the smaller of the two counts). Relays accept messages of very different sizes and a larger one is never delivered.
 
 ### Changed
-- `APP_FORMAT` 5: cached sticker packs are rebuilt on the next request. A pack with moving stickers is several times larger than one with previews; `MAX_ATTACHMENT_SIZE_MB` and the shrink-then-drop logic apply as before (animated stickers are shrunk by the converter and keep moving).
+- `APP_FORMAT` 5: cached sticker packs are rebuilt on the next request. A cached app is also rebuilt when the pack limit it was built under differs from the current one, so an app built under a larger limit is never served.
+- A sticker pack counts as sent (☑️) only when the core reports the message delivered; if the mail server refuses it the reaction is ❌ with the reason, and after 10 minutes without an answer the sender is told. The message state is read with growing pauses, about 45 reads at the very most per pack sent.
+- Over the limit, only the animations larger than their share of it are re-encoded (lower quality, frame rate and size, still moving, timing kept), so that all of them fit; before, a pack over the attachment limit lost its animation to a 256 px still or lost stickers. Stickers are left out only when that is not enough. The reply says how many were reduced.
 
 ### Load
 - What runs how often: one converter process per animated or video sticker that is not in the cache (a relayed message or a pack entry), at most 2 at a time for the whole bot, one conversion per sticker id however many ask; a cache hit is one file lookup and copy. No timer, no database or config read in the path; the cache is swept at most every 10 minutes, after a conversion. A test with 150 stickers and 600 requests makes 150 conversions, never more than 2 at once; a 150-sticker pack costs 150 downloads, 150 conversions and no preview download, a rebuilt one none of either.
@@ -29,7 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   | the same pack again, stickers cached | 0.0 s | 0 s | | |
 
   Before (previews only, `STICKER_ANIMATION=0`): 0.1 s and no converter for the pack of 120, nothing for a relayed sticker. The event loop's worst lag during conversion was 10 ms.
-- A full pack is about 25 MB (31 MB at the worst case of 120 stickers of 250 KB) instead of a few MB. A test relay (chatmail.uk) accepted a 31 MB attachment and did not take a 40 MB one.
+- At the default pack limit of 20 MB (same setup, 120 stickers): the 120 `.tgs` pack is 18.4 MB with all 120 stickers, 98 of them reduced (p50 153 KB, max 179 KB; mostly 256-384 px at 12-15 frames/s, 7 at the lowest 192 px / 10), 47 s wall and 92 s of converter CPU (without a limit: 24.7 MB, 28 s, 55 s). The 120 `.webm` pack: 18.5 MB, all 120, 96 reduced, 53 s, 103 s.
 
 ## [2.42.4] - 2026-12-19
 

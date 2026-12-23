@@ -83,6 +83,7 @@ JOB_TIMEOUT = 1200.0
 ICON_SIZE = 128
 SHRINK_DIM = 256                   # when the package is too big the stickers are re-encoded to this size
 XDC_OVERHEAD = 128 * 1024          # html, js, css, icon, manifest
+DEFAULT_MAX_BYTES = 20 * 1024 * 1024   # the app's size limit; the bot passes MAX_STICKER_PACK_SIZE_MB (bot.py)
 # The long tap asks the bot (a status update goes app -> relay -> bot, the Sticker message and the ack go back).
 # Chatmail delivery is normally 1-5 s per hop (2.42.1: 20 s was far too long to stare at "Sending..." when the bot
 # cannot answer, e.g. the app was forwarded; the bot now also answers such a tap with an error at once, so this is only
@@ -297,7 +298,7 @@ def _normalise(data: bytes) -> Optional[_Item]:
 
 def _shrink(item: _Item) -> _Item:
     if item.animated:
-        return item                # shrunk before, by the converter (_shrink_animated): this would keep one frame
+        return item                # the converter does that (_shrink_animated): here it would keep one frame
     try:
         from PIL import Image
         with Image.open(io.BytesIO(item.data)) as im:
@@ -347,18 +348,44 @@ def _write_xdc(path: str, title: str, items: List[_Item], icon_src: Optional[_It
     return os.path.getsize(path)
 
 
-async def _shrink_animated(items: List[_Item], limit: int) -> bool:
-    """When the pack is over the limit, re-encode its animated stickers smaller (one at a time, through the
-    converter). True if any became smaller."""
+def _share(sizes: list, available: int) -> Optional[int]:
+    """The largest size a sticker may keep so that all of them, cut to it, fit `available` bytes: the small
+    ones stay as they are and leave their room to the big ones. None when everything already fits."""
+    left = max(0, available)
+    for i, size in enumerate(sorted(sizes)):
+        share = left // (len(sizes) - i)
+        if size > share:
+            return share
+        left -= size
+    return None
+
+
+async def _shrink_animated(items: List[_Item], limit: int) -> int:
+    """When the pack is over its limit, re-encode the animated stickers that are larger than their share of it
+    (lower quality, frame rate and size, still moving), so that stickers are dropped only if that is not enough.
+    Returns how many became smaller. CONVERT_PARALLEL at a time, like the conversions."""
     if sum(len(i.data) for i in items) + XDC_OVERHEAD <= limit:
-        return False
-    shrunk = False
-    for item in items:
-        if item.animated:
-            small = await sticker_anim.shrink(item.data)
-            if small and len(small) < len(item.data):
-                item.data, shrunk = small, True
-    return shrunk
+        return 0
+    moving = [i for i in items if i.animated]
+    share = _share([len(i.data) for i in moving], limit - XDC_OVERHEAD - sum(len(i.data) for i in items if not i.animated))
+    if share is None:
+        return 0
+
+    async def one(item):
+        small = await sticker_anim.shrink(item.data, share)
+        if small and len(small) < len(item.data):
+            item.data = small
+            return 1
+        return 0
+
+    tasks = [asyncio.ensure_future(one(i)) for i in moving if len(i.data) > share]
+    try:
+        return sum(await asyncio.gather(*tasks))
+    except BaseException:
+        for t in tasks:
+            t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
 
 
 def _build_package(path: str, title: str, items: List[_Item], limit: int, icon_src: Optional[_Item] = None, ident: Optional[dict] = None) -> tuple:
@@ -386,7 +413,7 @@ def _build_package(path: str, title: str, items: List[_Item], limit: int, icon_s
         notes = [n for n in notes if n[0] != "dropped"] + [("dropped", -1)]
         size = _write_xdc(path, title, items, icon_src, ident)
     if size > limit:
-        raise StickerPackError(f"The sticker app is {size // 1024 // 1024} MB, over the {limit // 1024 // 1024} MB attachment limit.")
+        raise StickerPackError(f"The sticker app is {size // 1024 // 1024} MB, over the {limit // 1024 // 1024} MB limit for sticker packs.")
     return len(items), notes
 
 
@@ -411,7 +438,9 @@ def _entry_dir(root: str, key: str) -> str:
     return os.path.join(root, key)
 
 
-def _read_cache(root: str, key: str) -> Optional[PackResult]:
+def _read_cache(root: str, key: str, limit: Optional[int] = None) -> Optional[PackResult]:
+    """The cached app of a set, or None. With `limit` (serving the pack) an app built under another size limit
+    is a miss; without it (a tap on an app already sent) the limit does not matter."""
     try:
         with open(os.path.join(_entry_dir(root, key), "meta.json"), "r", encoding="utf-8") as f:
             meta = json.load(f)
@@ -421,6 +450,8 @@ def _read_cache(root: str, key: str) -> Optional[PackResult]:
         # meta.json is data on disk: the file it names must be a regular file inside the cache
         real_root = os.path.realpath(root)
         if os.path.islink(path) or not os.path.realpath(path).startswith(real_root + os.sep) or not os.path.isfile(path):
+            return None
+        if limit is not None and (meta.get("limit") != limit or os.path.getsize(path) > limit):
             return None
         return PackResult(path=path, title=meta["title"], name=meta["name"], count=int(meta["count"]), total=int(meta["total"]),
                           hash=int(meta["hash"]), notes=[tuple(n) for n in meta.get("notes", [])], from_cache=True, build=str(meta.get("build", "")))
@@ -468,7 +499,7 @@ def _evict_cache_locked(root: str, keep: Optional[str] = None) -> None:
             total -= size
 
 
-def _store(root: str, key: str, res: PackResult, built_path: str, meta_hash: Optional[int] = None) -> PackResult:
+def _store(root: str, key: str, res: PackResult, built_path: str, meta_hash: Optional[int] = None, limit: Optional[int] = None) -> PackResult:
     """Move a freshly built .xdc into its cache slot and write meta.json."""
     hdir = re.sub(r"[^0-9A-Za-z_-]", "_", str(res.hash))
     fname = safe_filename(res.title, key)
@@ -477,7 +508,7 @@ def _store(root: str, key: str, res: PackResult, built_path: str, meta_hash: Opt
     dest = os.path.join(dest_dir, fname)
     os.replace(built_path, dest)
     meta = {"hash": res.hash if meta_hash is None else meta_hash, "title": res.title, "name": res.name, "count": res.count, "total": res.total,
-            "notes": res.notes, "dir": hdir, "file": fname, "app_format": APP_FORMAT, "build": res.build}
+            "notes": res.notes, "dir": hdir, "file": fname, "app_format": APP_FORMAT, "build": res.build, "limit": limit}
     tmp = os.path.join(_entry_dir(root, key), "meta.json.tmp")
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(meta, f)
@@ -644,7 +675,7 @@ async def _run_job(client, name: str, root: str, job: Job, privileged: bool, max
     key = job.key
     job_sem, dl_sem = _semaphores()
     async with job_sem:
-        cached = await asyncio.to_thread(_read_cache, root, key)
+        cached = await asyncio.to_thread(_read_cache, root, key, max_bytes)
         if not job.privileged and not _allow_lookup():
             raise StickerPackError("Too many sticker packs were requested in the last hour; try again later.")
         try:
@@ -712,10 +743,11 @@ async def _run_job(client, name: str, root: str, job: Job, privileged: bool, max
                 return items, failed
 
             items, failed = await asyncio.to_thread(read_items)
-            if await _shrink_animated(items, max_bytes):
-                notes.append(("shrunk", SHRINK_DIM))
+            reduced = await _shrink_animated(items, max_bytes)
+            if reduced:
+                notes.append(("reduced", reduced))
             kept, more = await asyncio.to_thread(_build_package, out, title, items, max_bytes, thumb_item, {"name": key, "build": build})
-            notes += [n for n in more if not (n[0] == "shrunk" and n in notes)]
+            notes += more
             previews = sum(1 for k, (b, animated) in zip(kinds, blobs) if k != "static" and b and not animated)
             if previews:
                 notes.append(("previews", previews))
@@ -726,7 +758,7 @@ async def _run_job(client, name: str, root: str, job: Job, privileged: bool, max
             # A pack with missing stickers is stored with hash 0: Telegram never answers "not modified" for it,
             # so the next request after SET_VERIFY_TTL builds it again instead of keeping the hole for days.
             complete = not failed
-            result = await asyncio.to_thread(_store, root, key, result, out, set_hash if complete else 0)
+            result = await asyncio.to_thread(_store, root, key, result, out, set_hash if complete else 0, max_bytes)
             await asyncio.to_thread(_evict_cache, root, os.path.dirname(result.path))
             if complete:
                 _verified[key] = time.monotonic()
@@ -735,12 +767,12 @@ async def _run_job(client, name: str, root: str, job: Job, privileged: bool, max
             await asyncio.to_thread(shutil.rmtree, work, True)
 
 
-def start_pack_job(client, name: str, root: str, privileged: bool = False, max_bytes: int = 50 * 1024 * 1024):
+def start_pack_job(client, name: str, root: str, privileged: bool = False, max_bytes: int = DEFAULT_MAX_BYTES):
     """Return (job, cached): the finished PackResult when it is cached and fresh (job None), or the
     job that builds it (a running one for the same set is shared). Raises StickerPackError when the
     queue is full. Must run on the event loop that does the work."""
     key = name.lower()
-    cached = _read_cache(root, key)
+    cached = _read_cache(root, key, max_bytes)
     if cached and time.monotonic() - _verified.get(key, -1e9) < SET_VERIFY_TTL:
         _touch(cached)
         return None, cached
@@ -786,9 +818,11 @@ def describe_notes(res: PackResult) -> List[str]:
         if kind == "previews":
             lines.append(f"{n} animated or video stickers could not be converted and are shown as a still preview.")
         elif kind == "shrunk":
-            lines.append(f"The stickers were reduced to {n} px to fit the attachment limit.")
+            lines.append(f"The stickers were reduced to {n} px to fit the size limit of a sticker pack.")
+        elif kind == "reduced":
+            lines.append(f"{n} animations were reduced in quality to fit the size limit of a sticker pack.")
         elif kind == "dropped":
-            lines.append("The last stickers were left out to fit the attachment limit." if n < 0 else f"The last {n} stickers were left out to fit the attachment limit.")
+            lines.append("The last stickers were left out to fit the size limit of a sticker pack." if n < 0 else f"The last {n} stickers were left out to fit the size limit of a sticker pack.")
         elif kind == "failed":
             lines.append(f"{n} stickers could not be downloaded and are missing.")
         elif kind == "truncated":

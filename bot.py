@@ -245,6 +245,9 @@ def _env_int(name: str, default: int, low: int = 1, high: int = 256) -> int:
 
 
 TG_CONCURRENT_UPDATES = _env_int("TG_CONCURRENT_UPDATES", 16)
+# A sticker pack app has its own, lower limit: relays accept messages of very different sizes, and one that is too
+# large for a relay is never delivered. Never above the limit of attachments in general.
+MAX_STICKER_PACK_SIZE = min(_env_int("MAX_STICKER_PACK_SIZE_MB", 20, 1, 1024) * 1024 * 1024, MAX_ATTACHMENT_SIZE)
 
 db_lock = threading.Lock()
 

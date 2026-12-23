@@ -3,8 +3,8 @@
     python -I sticker_worker.py KIND INPUT OUTPUT MAX_BYTES
 
 KIND is `tgs` (gzipped Lottie, rendered with rlottie), `webm` (VP9 video sticker with alpha, decoded with the
-ffmpeg binary of imageio-ffmpeg) or `webp` (re-encode an animated WebP of our own smaller, for a pack that
-is over the attachment limit). The input is untrusted: the process limits its own memory, CPU time and
+ffmpeg binary of imageio-ffmpeg) or `webp` (re-encode an animated WebP of our own to at most MAX_BYTES,
+for a pack that is over its size limit). The input is untrusted: the process limits its own memory, CPU time and
 output size before it reads anything, inflates a .tgs only up to MAX_JSON_BYTES and refuses a Lottie that
 points at image files. sticker_anim.py starts it, with a wall-clock timeout and an almost empty environment.
 
@@ -44,7 +44,17 @@ RUNGS = (
     (192, 10, 40, 30),
 )
 _QUALITY_WEIGHT = {75: 1.1, 70: 1.0, 65: 0.92, 50: 0.82, 40: 0.75}
-SHRINK_RUNG = (256, 10, 45, 30)
+# the same, for an animation that is already a WebP of ours and must get smaller (a pack over its limit)
+SHRINK_RUNGS = (
+    (384, 20, 70, 50),
+    (320, 20, 65, 40),
+    (320, 15, 60, 40),
+    (256, 15, 60, 40),
+    (256, 12, 50, 30),
+    (224, 10, 45, 30),
+    (192, 10, 40, 30),
+    (160, 8, 40, 20),
+)
 
 
 class Unfit(Exception):
@@ -225,26 +235,43 @@ def convert_webm(src: str, max_bytes: int) -> bytes:
 
 
 def shrink_webp(src: str, max_bytes: int) -> bytes:
-    """One of our own animated WebPs at SHRINK_RUNG."""
+    """One of our own animated WebPs again, lower in size, frame rate and quality until it has max_bytes. If
+    even the last rung is larger, that smallest result (the pack then drops fewer stickers), else Unfit."""
     from PIL import Image
-    side, fps, q, aq = SHRINK_RUNG
     Image.MAX_IMAGE_PIXELS = 2048 * 2048
-    frames, ms = [], 0
+    frames, ends, ms = [], [], 0
     with Image.open(src) as im:
         for i in range(min(getattr(im, "n_frames", 1), 256)):
             im.seek(i)
             im.load()
-            ms += im.info.get("duration", 0) or 0
-            frame = im.convert("RGBA")
-            frame.thumbnail((side, side), Image.Resampling.LANCZOS)
-            frames.append(frame)
-    seconds = ms / 1000 or len(frames) / fps
-    count = max(1, min(len(frames), int(round(seconds * fps))))
-    picked = [frames[i * len(frames) // count] for i in range(count)]
-    blob = encode_webp(picked, _durations(count, seconds), q, aq)
-    if len(blob) > max_bytes:
-        raise Unfit()
-    return blob
+            ms += im.info.get("duration", 0) or 100
+            frames.append(im.convert("RGBA"))
+            ends.append(ms)
+    seconds, side = ms / 1000, max(frames[0].size)
+    best = [None]
+
+    def encode(rung):
+        rung_side, fps, q, aq = rung
+        count = max(1, min(len(frames), int(round(seconds * fps))))
+        picked, i = [], 0
+        for n in range(count):             # by time, not by frame number: a WebP holds a pause as one long frame
+            while i < len(frames) - 1 and ends[i] <= n * ms / count:
+                i += 1
+            picked.append(frames[i])
+        if side > rung_side:
+            size = tuple(max(1, round(v * rung_side / side)) for v in frames[0].size)
+            picked = [f.resize(size, Image.Resampling.LANCZOS) for f in picked]
+        blob = encode_webp(picked, _durations(count, seconds), q, aq)
+        if best[0] is None or len(blob) < len(best[0]):
+            best[0] = blob
+        return blob
+
+    try:
+        return fit_ladder(encode, max_bytes, SHRINK_RUNGS)
+    except Unfit:
+        if len(best[0]) < os.path.getsize(src):
+            return best[0]
+        raise
 
 
 def convert(kind: str, src: str, max_bytes: int) -> bytes:

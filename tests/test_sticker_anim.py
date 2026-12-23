@@ -472,6 +472,54 @@ class TestRelayedStickers(AnimBase):
         self.assertTrue(os.path.isfile(os.path.join(self.cache, f"{anim.CACHE_VERSION}-ub-77001.webp")))
 
 
+class TestShrink(unittest.TestCase):
+    def test_the_share_leaves_small_stickers_alone(self):
+        self.assertIsNone(sp._share([10, 20, 30], 60))
+        self.assertEqual(sp._share([10, 200, 300], 110), 50)
+        self.assertEqual(sp._share([300, 300, 300], 300), 100)
+        self.assertEqual(sp._share([5], 0), 0)
+
+    def test_a_pause_stays_a_pause(self):
+        imgs = [Image.new("RGBA", (384, 384), (i * 20, 0, 0, 255)) for i in range(11)]
+        source = worker.encode_webp(imgs, [1000] + [100] * 10, 75, 100)        # 2 s, half of it standing still
+        code, blob = run_converter("webp", source, max_bytes=len(source) * 2)
+        self.assertEqual(code, 0)
+        durations = []
+        with Image.open(io.BytesIO(blob)) as im:
+            for i in range(im.n_frames):
+                im.seek(i)
+                im.load()
+                durations.append(im.info["duration"])
+        self.assertAlmostEqual(sum(durations), 2000, delta=20)
+        self.assertGreaterEqual(durations[0], 900)           # sampling by frame number would give it 1/11 of the time
+
+    def test_the_target_size_is_honoured_or_the_smallest_result_returned(self):
+        source = moving_webp(160, 12, noise=True)
+        code, blob = run_converter("webp", source, max_bytes=len(source) * 3 // 4)
+        self.assertEqual(code, 0)
+        self.assertLessEqual(len(blob), len(source) * 3 // 4)
+        code, floor = run_converter("webp", source, max_bytes=100)          # not reachable
+        self.assertEqual(code, 0)
+        self.assertLess(len(floor), len(blob))
+        self.assertGreater(len(frames_of(floor)), 1)
+
+
+class TestPackLimitSetting(unittest.TestCase):
+    def limit(self, **env):
+        code = "import bot; print(bot.MAX_STICKER_PACK_SIZE // 1024 // 1024, bot.MAX_ATTACHMENT_SIZE // 1024 // 1024)"
+        clean = {k: v for k, v in os.environ.items() if k not in ("MAX_STICKER_PACK_SIZE_MB", "MAX_ATTACHMENT_SIZE_MB")}
+        out = subprocess.run([sys.executable, "-c", code], cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                             env={**clean, "DB_PATH": ":memory:", **env}, capture_output=True, text=True, check=True)
+        return tuple(int(v) for v in out.stdout.split()[-2:])
+
+    def test_default_20_and_the_smaller_of_the_two_limits(self):
+        self.assertEqual(self.limit(), (20, 50))
+        self.assertEqual(self.limit(MAX_STICKER_PACK_SIZE_MB="100"), (50, 50))
+        self.assertEqual(self.limit(MAX_STICKER_PACK_SIZE_MB="30"), (30, 50))
+        self.assertEqual(self.limit(MAX_ATTACHMENT_SIZE_MB="10"), (10, 10))
+        self.assertEqual(self.limit(MAX_STICKER_PACK_SIZE_MB=""), (20, 50))
+
+
 # ---- sticker packs ---------------------------------------------------------------------------------------
 class PackClient:
     """The userbot for a set of animated and video stickers, with real Telethon documents."""
@@ -556,24 +604,90 @@ class TestAnimatedPack(Base, AnimBase):
             self.assertEqual(len(frames_of(zf.read("s/4.webp"))), 1)
             self.assertEqual(len(frames_of(zf.read("s/1.webp"))), 3)
 
-    def test_over_the_limit_the_stickers_are_shrunk_and_stay_animated(self):
-        blob = moving_webp(128, 8, noise=True)          # about 500 KB
-        self.assertLess(len(blob), sp.STICKER_MAX_BYTES)
-        limit = sp.XDC_OVERHEAD + len(blob) * 5 // 2
-        fake = FakeWorker(delay=0, blob=blob)
-        real = anim.run_worker
+    def test_over_the_limit_the_big_animations_are_reduced_and_none_is_dropped(self):
+        big, small = moving_webp(160, 12, noise=True), moving_webp(64, 3)
+        self.assertGreater(len(big), 200 * 1024)
+        client = PackClient(6, video_every=1000)
 
-        async def both(kind, src, dst, max_bytes=anim.MAX_BYTES):
-            if kind != "webp":
-                return await fake(kind, src, dst, max_bytes)
-            return await real(kind, src, dst, 10 * 1024 * 1024)
-        with patch.object(anim, "run_worker", both):
-            res = self.build(PackClient(3), max_bytes=limit)
-        notes = dict(res.notes)
-        self.assertIn("shrunk", notes)
+        async def convert(kind, src, dst, max_bytes=anim.MAX_BYTES):
+            if kind == "webp":
+                return await real(kind, src, dst, max_bytes)          # the real re-encoder
+            with open(src, "rb") as f:
+                i = int(f.read().split()[1]) - 9000
+            with open(dst, "wb") as f:
+                f.write(big if i < 4 else small)
+            return 0
+        real = anim.run_worker
+        limit = sp.XDC_OVERHEAD + 4 * 320 * 1024 + 2 * len(small)      # noise cannot go below ~250 KB
+        with patch.object(anim, "run_worker", convert):
+            res = self.build(client, max_bytes=limit)
+        self.assertEqual(res.count, 6)
+        self.assertEqual(dict(res.notes), {"reduced": 4})
+        self.assertIn("4 animations were reduced in quality", sp.describe_notes(res)[0])
         self.assertLessEqual(os.path.getsize(res.path), limit)
         with zipfile.ZipFile(res.path) as zf:
-            self.assertGreater(len(frames_of(zf.read("s/1.webp"))), 1)
+            for n in range(1, 5):
+                blob = zf.read(f"s/{n}.webp")
+                self.assertLess(len(blob), len(big))
+                self.assertGreater(len(frames_of(blob)), 1)
+            self.assertEqual(zf.read("s/5.webp"), small)          # the small ones are not touched
+
+    def test_150_over_the_limit_are_reduced_two_at_a_time(self):
+        fake = FakeWorker(blob=b"R" * 4000)
+        sizes = []
+
+        async def convert(kind, src, dst, max_bytes=anim.MAX_BYTES):
+            if kind == "webp":
+                sizes.append(max_bytes)
+                fake.blob = b"r" * min(max_bytes, 3999)
+            else:
+                fake.blob = moving_webp(64, 3) + b"\0" * 4000
+            return await fake(kind, src, dst, max_bytes)
+        limit = sp.XDC_OVERHEAD + 150 * 3000
+        with patch.object(anim, "run_worker", convert), patch.object(sp, "_icon", lambda item: None):
+            res = self.build(PackClient(150), max_bytes=limit)
+        self.assertEqual(res.count, 150)
+        self.assertEqual(len(sizes), 150)                       # one more pass each, never a loop
+        self.assertEqual(set(sizes), {3000})
+        self.assertLessEqual(fake.peak, anim.CONVERT_PARALLEL)
+        self.assertEqual(dict(res.notes), {"reduced": 150})
+
+    def test_stickers_are_dropped_only_when_reducing_is_not_enough(self):
+        blob = moving_webp(64, 3)
+
+        async def convert(kind, src, dst, max_bytes=anim.MAX_BYTES):
+            if kind == "webp":
+                return worker.EXIT_UNFIT                  # nothing gets smaller
+            with open(dst, "wb") as f:
+                f.write(blob + b"\0" * 100_000)
+            return 0
+        with patch.object(anim, "run_worker", convert):
+            res = self.build(PackClient(6), max_bytes=sp.XDC_OVERHEAD + 3 * 100_500)
+        self.assertEqual(dict(res.notes), {"dropped": 3})
+
+    def test_an_app_built_under_another_limit_is_not_served(self):
+        fake = FakeWorker(delay=0, blob=moving_webp(64, 3))
+        client = PackClient(3)
+        with patch.object(anim, "run_worker", fake):
+            big = self.build(client, max_bytes=50 * 1024 * 1024)
+            self.assertTrue(self.build(client, max_bytes=50 * 1024 * 1024).from_cache)
+            self.assertEqual(client.set_calls, 1)
+            smaller = self.build(client, max_bytes=20 * 1024 * 1024)       # fresh in the cache, but built under 50 MB
+            self.assertEqual((smaller.from_cache, client.set_calls), (False, 2))
+            self.assertNotEqual(smaller.build, big.build)
+            self.assertTrue(self.build(client, max_bytes=20 * 1024 * 1024).from_cache)
+            # a tap on the app that was sent does not depend on the limit
+            with tempfile.TemporaryDirectory() as d:
+                self.assertTrue(sp.extract_sticker(self.root, "moving", smaller.build, 0, d))
+            # an entry of a release that did not record the limit
+            meta_path = os.path.join(self.root, "moving", "meta.json")
+            with open(meta_path) as f:
+                meta = json.load(f)
+            del meta["limit"]
+            with open(meta_path, "w") as f:
+                json.dump(meta, f)
+            sp._verified.clear()
+            self.assertFalse(self.build(client, max_bytes=20 * 1024 * 1024).from_cache)
 
     def test_switched_off_packs_hold_previews_as_before(self):
         fake = FakeWorker()
