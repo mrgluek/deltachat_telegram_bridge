@@ -10,8 +10,11 @@ import json
 import calendar
 import os
 import re
+import shutil
+import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import zipfile
@@ -408,6 +411,176 @@ class TestCache(Base):
             sp._evict_cache(self.root)
         self.assertFalse(os.path.exists(a.path))
         self.assertTrue(os.path.exists(b.path))
+
+
+class TestCacheSettings(Base):
+    """2.44.0: STICKER_PACK_CACHE_DAYS / STICKER_PACK_CACHE_MB."""
+
+    def limits(self, **env):
+        """(days, MB) as a fresh import of the module reads them."""
+        clean = {k: v for k, v in os.environ.items() if not k.startswith("STICKER_PACK_CACHE_")}
+        code = "import sticker_packs as s; print(s.CACHE_TTL // 86400, s.CACHE_MAX_BYTES // 1048576)"
+        out = subprocess.check_output([sys.executable, "-c", code], env=dict(clean, **env), cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        return tuple(int(x) for x in out.split())
+
+    def test_defaults(self):
+        self.assertEqual(self.limits(), (30, 1024))
+
+    def test_overrides(self):
+        self.assertEqual(self.limits(STICKER_PACK_CACHE_DAYS="7", STICKER_PACK_CACHE_MB="2048"), (7, 2048))
+
+    def test_bad_values_fall_back_to_the_default(self):
+        for bad in ("", "a week", "1.5", "1GB"):
+            self.assertEqual(self.limits(STICKER_PACK_CACHE_DAYS=bad, STICKER_PACK_CACHE_MB=bad), (30, 1024), bad)
+
+    def test_values_are_bounded(self):
+        self.assertEqual(self.limits(STICKER_PACK_CACHE_DAYS="0", STICKER_PACK_CACHE_MB="-5"), (1, 100))    # never under 24 h
+        self.assertEqual(self.limits(STICKER_PACK_CACHE_DAYS="999999", STICKER_PACK_CACHE_MB="99999999"), (3650, 1048576))
+
+    def entries(self, n, age_days, size=1000):
+        """n cache entries, the i-th one `age_days(i)` days unused."""
+        paths, now = [], time.time()
+        for i in range(n):
+            d = os.path.join(self.root, f"set{i}", "1")
+            os.makedirs(d)
+            with open(os.path.join(d, "a.xdc"), "wb") as f:
+                f.truncate(size)
+            os.utime(d, (now - age_days(i) * 86400, now - age_days(i) * 86400))
+            paths.append(d)
+        return paths
+
+    def test_eviction_by_age_at_the_default(self):
+        young, old = self.entries(2, lambda i: (29, 31)[i])
+        sp._evict_cache(self.root)
+        self.assertEqual((os.path.isdir(young), os.path.isdir(old)), (True, False))
+
+    def test_eviction_by_size_with_hundreds_of_entries(self):
+        paths = self.entries(500, lambda i: (500 - i) / 100, size=10 * 1024 * 1024)    # sparse files; set0 is the oldest
+        real_open, opened = open, []
+
+        def spy(*a, **k):
+            opened.append(a)
+            return real_open(*a, **k)
+        with patch("builtins.open", spy):
+            sp._evict_cache(self.root)
+        kept = [os.path.isdir(p) for p in paths]
+        fits = sp.CACHE_MAX_BYTES // (10 * 1024 * 1024)
+        self.assertEqual(kept, [False] * (500 - fits) + [True] * fits)
+        self.assertEqual(opened, [])          # the sweep stats the entries, it reads none of them
+
+
+class TestCacheSweep(Base):
+    """2.44.0: what stays in the cache, and how often and where the sweep runs."""
+
+    def spy_sweeps(self):
+        calls, real = [], sp._evict_cache
+
+        def spy(*a):
+            calls.append(threading.current_thread() is threading.main_thread())     # the event loop runs in it
+            return real(*a)
+        p = patch.object(sp, "_evict_cache", spy)
+        p.start()
+        self.addCleanup(p.stop)
+        return calls
+
+    def test_one_sweep_per_build_off_the_event_loop_none_on_a_hit_or_a_tap(self):
+        calls = self.spy_sweeps()
+        client = FakeClient(n=3)
+
+        async def two_requesters():
+            (job, _), (same, _) = sp.start_pack_job(client, "cats", self.root), sp.start_pack_job(client, "cats", self.root)
+            self.assertIs(job, same)
+            return await job.task
+        res = asyncio.run(two_requesters())
+        self.assertEqual(calls, [False])
+        with patch.object(sp.os, "scandir", side_effect=AssertionError("walked the cache")):
+            self.assertTrue(self.run_job(client).from_cache)                  # a fresh hit
+            sp.extract_sticker(self.root, "cats", res.build, 0, self.tmp.name)   # a tap
+            sp._verified.clear()
+            self.assertTrue(self.run_job(client).from_cache)                  # "not modified"
+        self.assertEqual(calls, [False])
+
+    def test_scandir_calls_are_bounded_per_entry(self):
+        for i in range(200):
+            d = os.path.join(self.root, f"set{i}", "1")
+            os.makedirs(d)
+            with open(os.path.join(d, "a.xdc"), "wb") as f:
+                f.write(b"x")
+        real, calls = os.scandir, []
+
+        def spy(path):
+            calls.append(path)
+            return real(path)
+        with patch.object(sp.os, "scandir", spy):
+            sp._evict_cache(self.root)
+        self.assertEqual(len(calls), 1 + 2 * 200)      # the root, then each set and each build once
+
+    def test_an_updated_set_keeps_only_its_newest_build(self):
+        client = FakeClient(n=3)
+        first = self.run_job(client)
+        sp._verified.clear()
+        client.hash = 222
+        second = self.run_job(client)
+        self.assertEqual(sorted(os.listdir(os.path.join(self.root, "cats"))), ["222", "meta.json"])
+        self.assertFalse(os.path.exists(first.path))
+        sp._verified.clear()
+        client.hash, client.title = 333, "Dogs"
+        third = self.run_job(client)
+        with open(third.path, "rb"):
+            pass
+        self.assertFalse(os.path.exists(second.path))
+
+    def test_the_same_hash_under_a_new_title_leaves_one_file(self):
+        client = FakeClient(n=3)
+        client.fail_ids = {1}                          # incomplete: stored with hash 0, built again
+        first = self.run_job(client)
+        sp._verified.clear()
+        client.title = "Dogs"
+        second = self.run_job(client)
+        self.assertEqual(os.listdir(os.path.dirname(second.path)), [os.path.basename(second.path)])
+        self.assertNotEqual(first.path, second.path)
+
+    def test_old_work_dirs_go_and_a_running_one_stays(self):
+        self.assertGreater(sp.WORK_TTL, sp.JOB_TIMEOUT)
+        old, new = os.path.join(self.root, ".work-old"), os.path.join(self.root, ".work-new")
+        for d in (old, new):
+            os.makedirs(d)
+            open(os.path.join(d, "0.bin"), "wb").close()
+        then = time.time() - sp.WORK_TTL - 60
+        os.utime(old, (then, then))
+        sp._evict_cache(self.root)
+        self.assertEqual(os.listdir(self.root), [".work-new"])
+        self.assertEqual(os.listdir(new), ["0.bin"])
+
+    def test_the_set_directory_goes_with_its_last_build(self):
+        res = self.run_job(FakeClient(n=2))
+        old = time.time() - sp.CACHE_TTL - 60
+        os.utime(os.path.dirname(res.path), (old, old))
+        os.makedirs(os.path.join(self.root, "leftover"))
+        open(os.path.join(self.root, "leftover", "meta.json"), "w").close()
+        sp._evict_cache(self.root)
+        self.assertEqual(os.listdir(self.root), [])
+
+    def test_a_directory_that_vanishes_does_not_end_the_sweep(self):
+        old = time.time() - sp.CACHE_TTL - 60
+        for name in ("a", "b", "c"):
+            d = os.path.join(self.root, name, "1")
+            os.makedirs(d)
+            os.utime(d, (old, old))
+        real = os.scandir
+        for gone in (os.path.join(self.root, "a"), os.path.join(self.root, "b", "1")):
+            def flaky(path, gone=gone):
+                if path == gone:
+                    raise FileNotFoundError(path)
+                return real(path)
+            for name in ("a", "b", "c"):
+                d = os.path.join(self.root, name, "1")
+                os.makedirs(d, exist_ok=True)
+                os.utime(d, (old, old))
+            with patch.object(sp.os, "scandir", flaky), patch.object(sp.shutil, "rmtree", wraps=shutil.rmtree) as rm:
+                sp._evict_cache(self.root)
+            self.assertIn(os.path.join(self.root, "c", "1"), [c.args[0] for c in rm.call_args_list], gone)
+            self.assertFalse(os.path.exists(os.path.join(self.root, "c")), gone)
 
 
 class TestHandler(Base):

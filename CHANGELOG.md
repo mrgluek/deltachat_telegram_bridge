@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.44.0] - 2026-12-23
+
+### Added
+- `STICKER_PACK_CACHE_DAYS` and `STICKER_PACK_CACHE_MB`: how long a built sticker pack app is kept after its last use, and how much disk the cache of packs may take.
+
+### Changed
+- The sticker pack cache now keeps unused packs for **30 days** (was 3) and up to **1 GB** (was 300 MB). A pack that had left the cache could no longer send a real sticker from the apps already in chats, because a rebuild is a new build. The data directory may therefore grow by about 700 MB more than before. The per-sticker converted cache is unchanged.
+
+### Fixed
+- Older builds of an updated set are removed when the new one is stored; they could never be served again but took room in the cache.
+- The cache sweep removes `.work-*` directories older than an hour (left by a restart) and the directory of a set whose last build is gone, and an entry that vanishes mid-sweep no longer ends the sweep.
+
 ## [2.43.0] - 2026-12-23
 
 ### Added
