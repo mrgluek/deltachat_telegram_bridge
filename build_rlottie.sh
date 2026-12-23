@@ -24,6 +24,12 @@ budget=src/lottie/lottieitem.cpp
 grep -qx 'static constexpr size_t kMaxShapeContentBudget = 15000;' "$work/$budget"
 sed -i 's/^static constexpr size_t kMaxShapeContentBudget = 15000;$/static constexpr size_t kMaxShapeContentBudget = 4000000;/' "$work/$budget"
 grep -qx 'static constexpr size_t kMaxShapeContentBudget = 4000000;' "$work/$budget"
+# An upstream bug: an outline of more than 32767 points is skipped without telling the task's owner that it is
+# done, and the caller then waits for itself forever (a 270 byte sticker with a dash of 0.01 holds a converter
+# until its timeout). Finish the task as the normal end of the function does.
+raster=src/vector/vraster.cpp
+sed -i '/mPath.points().size() + mPath.segments() > SHRT_MAX) {$/{n;s/^\( *\)return;$/\1mPath = VPath();\n\1mRle.notify();\n\1return;/}' "$work/$raster"
+test "$(grep -A3 'mPath.segments() > SHRT_MAX) {$' "$work/$raster" | grep -cE '^ *(mPath = VPath\(\);|mRle.notify\(\);|return;)$')" = 3
 # no render threads and no model cache: one sticker per process. The image loader stays a separate module that
 # is not installed, so no picture decoder is ever loaded (Telegram stickers have no pictures).
 cmake -S "$work" -B "$work/build" -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DLOTTIE_THREAD=OFF -DLOTTIE_CACHE=OFF >/dev/null

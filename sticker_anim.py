@@ -273,6 +273,14 @@ def _kill(proc) -> None:
             pass
 
 
+def _kill_leftovers(pgid: int) -> None:
+    """Whatever the converter started and did not end (it cannot leave its process group)."""
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except (AttributeError, OSError):
+        pass                                     # nothing left, or a system without process groups
+
+
 async def run_worker(kind: str, src: str, dst: str, max_bytes: int = MAX_BYTES) -> int:
     """The exit status of sticker_worker.py (-1: killed after TIMEOUT). The caller holds a slot. The converter
     can write only in the directory of `dst`."""
@@ -290,6 +298,8 @@ async def run_worker(kind: str, src: str, dst: str, max_bytes: int = MAX_BYTES) 
     except BaseException:
         _kill(proc)
         raise
+    finally:
+        _kill_leftovers(proc.pid)               # however it ended
     if proc.returncode != 0 and err:
         logger.info(f"Sticker converter: {err.decode('utf-8', 'replace').strip()[-200:]}")
     return proc.returncode

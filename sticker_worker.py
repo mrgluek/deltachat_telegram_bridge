@@ -14,7 +14,8 @@ before anything is read or a decoder is loaded, this process
     libraries, read and write the directory of OUTPUT, and nothing else (no database, no session file, no
     /proc of the bot), with no TCP and, on kernels that can, no signals out of the sandbox;
   - (Linux) installs a seccomp filter: no sockets of any kind, no io_uring, no ptrace or process memory,
-    no signals to other processes, no changing their limits, no truncate or chmod.
+    no signals to other processes, no changing their limits, priority or scheduling, no truncate or chmod,
+    no leaving its process group.
 On Linux it refuses to convert if it cannot (EXIT_NO_SANDBOX); other systems are for development only and
 run unconfined. It also inflates a .tgs only up to MAX_JSON_BYTES, hands rlottie the JSON it has checked
 (re-serialised) and refuses a Lottie that points at image files.
@@ -113,16 +114,24 @@ _ARCH = {
     "x86_64": (0xC000003E, {"socket": 41, "connect": 42, "socketpair": 53, "kill": 62, "ptrace": 101, "rt_sigqueueinfo": 129,
                             "tkill": 200, "tgkill": 234, "rt_tgsigqueueinfo": 297, "prlimit64": 302, "process_vm_readv": 310,
                             "process_vm_writev": 311, "pidfd_send_signal": 424, "io_uring_setup": 425, "pidfd_open": 434,
-                            "pidfd_getfd": 438, "truncate": 76, "chmod": 90, "fchmod": 91, "fchmodat": 268, "fchmodat2": 452}),
+                            "pidfd_getfd": 438, "truncate": 76, "chmod": 90, "fchmod": 91, "fchmodat": 268, "fchmodat2": 452,
+                            "setpriority": 141, "sched_setscheduler": 144, "sched_setparam": 142, "sched_setattr": 314,
+                            "sched_setaffinity": 203, "ioprio_set": 251, "setsid": 112, "setpgid": 109}),
     "aarch64": (0xC00000B7, {"ptrace": 117, "kill": 129, "tkill": 130, "tgkill": 131, "rt_sigqueueinfo": 138, "socket": 198,
                              "socketpair": 199, "connect": 203, "rt_tgsigqueueinfo": 240, "prlimit64": 261, "process_vm_readv": 270,
                              "process_vm_writev": 271, "pidfd_send_signal": 424, "io_uring_setup": 425, "pidfd_open": 434,
-                             "pidfd_getfd": 438, "truncate": 45, "fchmod": 52, "fchmodat": 53, "fchmodat2": 452}),
+                             "pidfd_getfd": 438, "truncate": 45, "fchmod": 52, "fchmodat": 53, "fchmodat2": 452,
+                             "setpriority": 140, "sched_setscheduler": 119, "sched_setparam": 118, "sched_setattr": 274,
+                             "sched_setaffinity": 122, "ioprio_set": 30, "setsid": 157, "setpgid": 154}),
 }
 _DENIED = ("socket", "socketpair", "connect", "io_uring_setup", "ptrace", "process_vm_readv", "process_vm_writev", "kill",
            "tkill", "rt_sigqueueinfo", "rt_tgsigqueueinfo", "pidfd_open", "pidfd_getfd", "pidfd_send_signal",
            # Landlock does not cover these: truncate() by path before kernel 6.2, changing modes on any
-           "truncate", "chmod", "fchmod", "fchmodat", "fchmodat2")
+           "truncate", "chmod", "fchmod", "fchmodat", "fchmodat2",
+           # it shares the bot's user: it must not slow the bot down (priority, scheduler, CPU set, I/O class), nor
+           # leave its process group, which the parent kills when the conversion is over
+           "setpriority", "sched_setscheduler", "sched_setparam", "sched_setattr", "sched_setaffinity", "ioprio_set",
+           "setsid", "setpgid")
 
 
 def _libc():

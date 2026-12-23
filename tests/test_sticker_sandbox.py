@@ -1,12 +1,14 @@
 """2.43.0: the sticker converter is confined (Landlock and seccomp), and the decoders it runs on untrusted
 files are the fixed ones. The confinement tests need Linux; CI runs them on x86_64, on the runner and in the
 release image as docker-compose starts it."""
+import asyncio
 import io
 import json
 import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -50,6 +52,41 @@ class TestConfinement(unittest.TestCase):
         self.assertEqual({v for k, v in result.items() if k not in allowed}, {"denied"}, result)
 
 
+class TestLeftovers(unittest.TestCase):
+    """The converter cannot leave its process group (seccomp), and the parent ends the group when it is done."""
+
+    def test_a_process_the_converter_left_behind_is_killed_however_it_ends(self):
+        for code in (0, 4):
+            with self.subTest(exit=code), tempfile.TemporaryDirectory() as d:
+                fake = os.path.join(d, "fake_worker.py")
+                with open(fake, "w") as f:
+                    f.write("import os, subprocess, sys\n"
+                            "p = subprocess.Popen(['sleep', '30'], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+                            "open(os.path.join(os.path.dirname(sys.argv[3]), 'pid'), 'w').write(str(p.pid))\n"
+                            f"sys.exit({code})\n")
+                with patch.object(anim, "_WORKER", fake):
+                    self.assertEqual(asyncio.run(anim.run_worker("tgs", os.path.join(d, "in"), os.path.join(d, "out.webp"))), code)
+                with open(os.path.join(d, "pid")) as f:
+                    pid = int(f.read())
+                for _ in range(200):
+                    if not running(pid):
+                        break
+                    time.sleep(0.01)
+                self.assertFalse(running(pid))
+
+
+def running(pid: int) -> bool:
+    """A killed orphan may stay a zombie for a moment (or for good in a container without an init)."""
+    state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True) if not os.path.isdir("/proc") else None
+    if state is not None:
+        return bool(state.stdout.strip()) and not state.stdout.strip().startswith("Z")
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            return f.read().rsplit(")", 1)[1].split()[0] != "Z"
+    except (FileNotFoundError, ProcessLookupError):
+        return False
+
+
 class TestSeccompProgram(unittest.TestCase):
     """The filter, run by a small BPF interpreter: the same on a machine without seccomp."""
 
@@ -73,7 +110,8 @@ class TestSeccompProgram(unittest.TestCase):
                 for name in worker._DENIED:
                     if name in nr:
                         self.assertEqual(self.verdict(machine, nr[name]), "deny", name)
-                self.assertIn("truncate", nr)
+                for name in ("truncate", "setpriority", "sched_setscheduler", "sched_setaffinity", "setsid", "setpgid"):
+                    self.assertIn(name, nr)
                 self.assertEqual(self.verdict(machine, nr["tgkill"], arg=1000), "allow")
                 self.assertEqual(self.verdict(machine, nr["tgkill"], arg=1), "deny")
                 self.assertEqual(self.verdict(machine, nr["prlimit64"], arg=0), "allow")
@@ -136,6 +174,27 @@ class TestRlottie(unittest.TestCase):
         scale = frame.width / 512
         drawn = sum(frame.getpixel((int((60 + (n % 8) * 56) * scale), int((60 + (n // 8) * 56) * scale)))[3] > 200 for n in range(64))
         self.assertEqual(drawn, 64)
+
+    @unittest.skipUnless(anim.rlottie_commit(), "needs the rlottie of build_rlottie.sh (the release image)")
+    def test_an_outline_of_too_many_points_does_not_hang(self):
+        """Upstream skipped it without ending its task and then waited for itself until the timeout."""
+        stroke = {"ty": "st", "c": {"a": 0, "k": [1, 0, 0, 1]}, "o": {"a": 0, "k": 100}, "w": {"a": 0, "k": 4}, "lc": 2, "lj": 2,
+                  "d": [{"n": "d", "v": {"a": 0, "k": 0.01}}, {"n": "g", "v": {"a": 0, "k": 0.01}}, {"n": "o", "v": {"a": 0, "k": 0}}]}
+        rect = {"ty": "rc", "p": {"a": 0, "k": [256, 256]}, "s": {"a": 0, "k": [400, 400]}, "r": {"a": 0, "k": 0}}
+        corner = {"c": True, "i": [[0, 0]] * 1000, "o": [[0, 0]] * 1000, "v": [[(i * 37) % 500, (i * 91) % 500] for i in range(1000)]}
+        path = {"ty": "sh", "ks": {"a": 0, "k": corner}}
+        fill = {"ty": "fl", "c": {"a": 0, "k": [0, 1, 0, 1]}, "o": {"a": 0, "k": 100}}
+        transform = {"ty": "tr", "p": {"a": 0, "k": [0, 0]}, "a": {"a": 0, "k": [0, 0]}, "s": {"a": 0, "k": [100, 100]},
+                     "r": {"a": 0, "k": 0}, "o": {"a": 0, "k": 100}}
+        for name, items in (("a dash of 0.01", [rect, stroke]), ("60 outlines of 1000 points", [path] * 60 + [fill])):
+            with self.subTest(name):
+                data = lottie(0.5)
+                data["layers"] = [{"ddd": 0, "ind": 1, "ty": 4, "sr": 1, "ip": 0, "op": 30, "st": 0, "ks": {},
+                                   "shapes": [{"ty": "gr", "it": items + [transform]}]}]
+                started = time.monotonic()
+                code, _ = run_converter("tgs", tgs(data))
+                self.assertNotEqual(code, -1)                        # -1: killed after the timeout
+                self.assertLess(time.monotonic() - started, anim.TIMEOUT - 2)
 
     @unittest.skipUnless(anim.rlottie_commit(), "needs the rlottie of build_rlottie.sh (the release image)")
     def test_a_composition_that_contains_itself_does_not_crash(self):
