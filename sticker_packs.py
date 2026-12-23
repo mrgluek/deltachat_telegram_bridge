@@ -18,7 +18,9 @@ What runs how often (the load gate; production is a handful of users, a pack is 
     Image processing and zipping run in one worker thread per job, not on the event loop. No database
     or config read happens anywhere in the per-sticker path.
   - the cache is a directory per set (cache/stickers/<name>/<hash>/), swept when a job starts: entries
-    unused for CACHE_TTL are deleted, and the total is capped at CACHE_MAX_BYTES.
+    unused for CACHE_TTL (STICKER_PACK_CACHE_DAYS) are deleted, and the total is capped at CACHE_MAX_BYTES
+    (STICKER_PACK_CACHE_MB). The sweep runs in a worker thread and only stats the entries, it opens none;
+    nothing else walks the cache (a request or a tap reads the meta.json of one set).
 
 Taps (2.42.0), what runs how often: one status update per tap in, one Sticker message and one ack out. Per
   update: one RPC to read it, then (only for a sticker request) one to read the app message, one zip read
@@ -67,8 +69,20 @@ MAX_BUILDS_PER_HOUR = 20           # cache-miss builds strangers share (the owne
 SET_VERIFY_TTL = 600               # a cached pack is revalidated with Telegram at most this often
 APP_FORMAT = 5                     # bump when the generated app changes; a cache entry of another format is a miss
                                    # (1 = 2.41.0, no webxdc.js; 2 = 2.41.1; 3 = 2.42.0, pack.json and the bot-sent sticker; 4 = 2.42.1, 10 s wait; 5 = 2.43.0, moving stickers)
-CACHE_TTL = 3 * 86400              # an unused cache entry is deleted after this (the minimum promised is 24 h)
-CACHE_MAX_BYTES = 300 * 1024 * 1024
+
+
+def _env_int(name: str, default: int, low: int, high: int) -> int:
+    """An integer setting clamped to low..high; unset or unreadable is the default."""
+    try:
+        return max(low, min(high, int(os.environ.get(name, default))))
+    except (TypeError, ValueError):
+        return default
+
+
+# An unused cache entry is deleted after CACHE_TTL (never less than the promised 24 h). Once a pack has left the
+# cache, apps already sent can no longer have the bot send its stickers (a rebuild gets a new build id).
+CACHE_TTL = _env_int("STICKER_PACK_CACHE_DAYS", 30, 1, 3650) * 86400
+CACHE_MAX_BYTES = _env_int("STICKER_PACK_CACHE_MB", 1024, 100, 1024 * 1024) * 1024 * 1024
 STICKER_MAX_BYTES = 1024 * 1024    # a single downloaded sticker (Telegram's own limit is 512 KB)
 # Longer than the userbot's flood_sleep_threshold (60 s): Telethon sleeps through a FloodWait up to that
 # long inside the call, and a shorter timeout would cancel it and start the next sticker into the same wait.
