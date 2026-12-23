@@ -19,6 +19,7 @@ import tempfile
 import time
 
 import database
+import sticker_anim
 import imaging
 from deltachat2 import MsgData
 
@@ -67,6 +68,10 @@ async def _send_sticker_to_tg(tg_chat_id, dc_chat_id, msg_id, file_path, formatt
     back to sending a photo."""
     import bot as _bot_module
     converted = None
+    # one that came from Telegram as .tgs or .webm (we converted it, core kept the bytes) goes back as that
+    original = await asyncio.to_thread(sticker_anim.original_of, file_path)
+    if original:
+        file_path = original
     if not file_path.lower().endswith(_TG_STICKER_SUFFIXES):
         converted = await asyncio.to_thread(_sticker_to_webp, file_path)
         if not converted:

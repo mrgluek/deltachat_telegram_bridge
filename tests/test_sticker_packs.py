@@ -718,10 +718,36 @@ class TestAuditFollowup(Base):
         self.assertTrue(asyncio.run(go()))
 
 
+class TestPackByteBudget(unittest.TestCase):
+    def setUp(self):
+        dc_events._pack_bytes.clear()
+        self.addCleanup(dc_events._pack_bytes.clear)
+
+    def test_packs_have_a_budget_of_their_own(self):
+        with tempfile.NamedTemporaryFile(suffix=".xdc") as f:
+            f.write(b"x" * 1000)
+            f.flush()
+            before = dc_events._preview_bytes_today()
+
+            async def send(counting_as_pack):
+                dc_events._preview_privileged.set(False)
+                dc_events._counting_as_pack.set(counting_as_pack)
+                await dc_events._send_preview_reply(MagicMock(), 1, 10, SimpleNamespace(file=f.name))
+            with patch.object(dc_events, "STICKER_PACK_DAILY_BYTES", 2500), patch.object(bot, "_dc_send_msg_with_stats", lambda *a: 1), \
+                    patch.object(dc_events, "_wait_for_global_dc_rate_limit", AsyncMock()):
+                asyncio.run(send(True))
+                asyncio.run(send(True))
+                with self.assertRaises(dc_events._PreviewBudgetExceeded):
+                    asyncio.run(send(True))                       # the third pack is over the pack budget
+                self.assertEqual(dc_events._preview_bytes_today(), before)      # previews are not used up by packs
+                asyncio.run(send(False))                          # and go on
+            self.assertEqual(dc_events._pack_bytes_today(), 2000)
+
+
 class TestHandlerBudgets(TestHandler):
     def test_a_stranger_is_stopped_before_any_telegram_call_when_the_byte_budget_is_used_up(self):
         client = FakeClient(n=5)
-        with patch.object(dc_events, "_preview_bytes_today", lambda: dc_events.PREVIEW_DAILY_BYTES):
+        with patch.object(dc_events, "_pack_bytes_today", lambda: dc_events.STICKER_PACK_DAILY_BYTES):
             self.run_handler(client, privileged=False)
         self.assertEqual(client.set_calls, [])
         self.assertEqual(self.reacts, ["⛔"])
@@ -735,7 +761,7 @@ class TestHandlerBudgets(TestHandler):
 
     def test_the_owner_is_not_held_to_them(self):
         client = FakeClient(n=3)
-        with patch.object(dc_events, "_preview_bytes_today", lambda: dc_events.PREVIEW_DAILY_BYTES), patch.object(dc_events, "allow_command_reply", lambda: False):
+        with patch.object(dc_events, "_pack_bytes_today", lambda: dc_events.STICKER_PACK_DAILY_BYTES), patch.object(dc_events, "allow_command_reply", lambda: False):
             self.run_handler(client, privileged=True)
         self.assertEqual(self.reacts, ["☑️"])
 

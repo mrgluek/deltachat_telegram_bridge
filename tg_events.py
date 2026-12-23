@@ -54,6 +54,7 @@ from security import (
 )
 from live_locations import get_live_location, set_live_location, clear_live_location
 import group_watch
+import sticker_anim
 import tg_albums
 from caching import (
     HISTORY_RELAY_COOLDOWN,
@@ -415,11 +416,19 @@ def _per_chat_serial(func):
             if len(locks) > 2000:
                 for k in [k for k, e in locks.items() if e[1] == 0]:
                     del locks[k]
-            entry = locks[chat_id] = [asyncio.Lock(), 0]
+            entry = locks[chat_id] = [asyncio.Lock(), 0, asyncio.Event()]
         entry[1] += 1
+        if entry[1] > 1:
+            entry[2].set()      # somebody waits: whoever holds the chat does not wait for a sticker conversion
         try:
             async with entry[0]:
-                return await func(update, context)
+                if entry[1] <= 1:
+                    entry[2].clear()
+                token = sticker_anim.waiting_room.set((chat_id, entry[2]))
+                try:
+                    return await func(update, context)
+                finally:
+                    sticker_anim.waiting_room.reset(token)
         finally:
             entry[1] -= 1
     return wrapper

@@ -212,7 +212,7 @@ class TestLadder(unittest.TestCase):
 class FakeWorker:
     """In place of the converter process: counts the calls and how many run at once."""
 
-    def __init__(self, delay=0.003, code=0, blob=b"RIFFfake"):
+    def __init__(self, delay=0.003, code=0, blob=b"RIFF\x00\x00\x00\x00WEBPfake"):
         self.delay, self.code, self.blob = delay, code, blob
         self.calls, self.order = 0, []
         self.active = self.peak = 0
@@ -362,6 +362,135 @@ class TestQueueAndCache(AnimBase):
         self.assertGreater(ticks, 3)
         self.assertLess(worst, 0.5)
 
+    # ---- finding 2: a sticker never holds up more than its own message -----------------------------------
+    def test_somebody_queued_behind_means_no_waiting(self):
+        fake = FakeWorker(delay=0.3)
+
+        async def go():
+            crowded = asyncio.Event()
+            anim.waiting_room.set((7, crowded))
+            asyncio.get_running_loop().call_later(0.05, crowded.set)      # the next message of the chat arrives
+            started = time.monotonic()
+            first = await anim.relay_file(self.source(b"a"), "bot-a")
+            took_first = time.monotonic() - started
+            started = time.monotonic()
+            second = await anim.relay_file(self.source(b"b"), "bot-b")     # and it is still waiting
+            took_second = time.monotonic() - started
+            while anim._state().inflight:
+                await asyncio.sleep(0.01)
+            return first, took_first, second, took_second, (await anim.cached("bot-a"))[0], (await anim.cached("bot-b"))[0]
+        with patch.object(anim, "run_worker", fake):
+            first, t1, second, t2, a, b = asyncio.run(go())
+        self.assertEqual((first, second), (None, None))
+        self.assertLess(t1, 0.25)
+        self.assertLess(t2, 0.1)
+        self.assertTrue(a and b)                      # the cache is filled for the next time
+
+    def test_after_running_out_of_patience_a_chat_does_not_wait_for_a_minute(self):
+        fake = FakeWorker(delay=0.2)
+
+        async def go():
+            anim.waiting_room.set((8, asyncio.Event()))
+            await anim.relay_file(self.source(b"a"), "bot-a")
+            started = time.monotonic()
+            await anim.relay_file(self.source(b"b"), "bot-b")
+            same_chat = time.monotonic() - started
+            anim.waiting_room.set((9, asyncio.Event()))
+            started = time.monotonic()
+            await anim.relay_file(self.source(b"c"), "bot-c")
+            return same_chat, time.monotonic() - started
+        anim._slow_chats.clear()
+        self.addCleanup(anim._slow_chats.clear)
+        with patch.object(anim, "run_worker", fake), patch.object(anim, "RELAY_WAIT", 0.1):
+            same_chat, other_chat = asyncio.run(go())
+        self.assertLess(same_chat, 0.05)
+        self.assertGreaterEqual(other_chat, 0.09)       # another chat still gets its patience
+
+    def test_a_relay_that_needs_a_queued_pack_sticker_moves_it_up(self):
+        fake = FakeWorker(delay=0.02)
+
+        async def go():
+            pack = [asyncio.ensure_future(anim.convert("tgs", self.source(f"pack{i}".encode(), f"p{i}.tgs"), f"ub-{i}")) for i in range(20)]
+            while fake.calls < anim.CONVERT_PARALLEL:
+                await asyncio.sleep(0.001)
+            out = await anim.relay_file(self.source(b"pack19", "r.tgs"), "ub-19")        # the last one in the queue
+            os.unlink(out)
+            done_at = fake.order.index(b"pack19")
+            await asyncio.gather(*pack)
+            return done_at, fake.calls
+        with patch.object(anim, "run_worker", fake):
+            done_at, calls = asyncio.run(go())
+        self.assertLessEqual(done_at, 2 * anim.CONVERT_PARALLEL)
+        self.assertEqual(calls, 20)
+
+    # ---- finding 8: a fault of the moment is not remembered like a bad file -----------------------------
+    def test_a_timeout_is_forgotten_after_ten_minutes_a_bad_file_after_a_day(self):
+        for code, ttl in ((-1, anim.FAIL_TTL_TRANSIENT), (worker.EXIT_IO, anim.FAIL_TTL_TRANSIENT), (-9, anim.FAIL_TTL_TRANSIENT),
+                          (worker.EXIT_BAD, anim.FAIL_TTL), (worker.EXIT_UNFIT, anim.FAIL_TTL)):
+            with self.subTest(code=code):
+                key = f"bot-{code + 100}"
+                fake = FakeWorker(delay=0, code=code)
+                with patch.object(anim, "run_worker", fake):
+                    asyncio.run(anim.relay_file(self.source(b"x"), key))
+                    marker = os.path.join(self.cache, f"{anim.CACHE_VERSION}-{key}.fail")
+                    for age, expected in ((ttl - 5, 1), (ttl + 5, 2)):
+                        old = time.time() - age
+                        os.utime(marker, (old, old))
+                        asyncio.run(anim.relay_file(self.source(b"x"), key))
+                        self.assertEqual(fake.calls, expected, age)
+
+    # ---- finding 1: the converter's output is not trusted --------------------------------------------
+    def test_only_a_plain_webp_file_is_taken_from_the_converter(self):
+        secret = self.source(b"RIFF\x00\x00\x00\x00WEBPthe database", "bridge.db")
+
+        def link(dst):
+            os.symlink(secret, dst)
+
+        def hard(dst):
+            os.link(secret, dst)
+
+        def junk(dst):
+            with open(dst, "wb") as f:
+                f.write(b"SQLite format 3")
+
+        def fifo(dst):
+            os.mkfifo(dst)
+        for n, plant in enumerate((link, hard, junk, fifo)):
+            with self.subTest(plant.__name__):
+                async def convert(kind, src, dst, max_bytes=anim.MAX_BYTES):
+                    plant(dst)
+                    return 0
+                with patch.object(anim, "run_worker", convert):
+                    self.assertIsNone(asyncio.run(anim.relay_file(self.source(b"x"), f"bot-planted{n}")))
+
+    # ---- finding 6: back to Telegram as what it was ------------------------------------------------------
+    def test_a_converted_sticker_goes_back_to_telegram_as_the_original(self):
+        import relay
+        blob = moving_webp(64, 3)
+        fake = FakeWorker(delay=0, blob=blob)
+        source = tgs()
+        with patch.object(anim, "run_worker", fake):
+            out = asyncio.run(anim.relay_file(self.source(source), "bot-back"))
+        self.addCleanup(os.unlink, out)
+        tg = MagicMock()
+        sent = []
+
+        async def send_sticker(chat_id, sticker, **kw):
+            sent.append((sticker.name, sticker.read()))
+            return MagicMock(message_id=5)
+        tg.bot.send_sticker = send_sticker
+        tg.bot.send_message = AsyncMock(return_value=MagicMock(message_id=6))
+        with patch.object(bot, "tg_app", tg), patch.object(bot, "_get_tg_chat_desc", str), patch("relay.database.save_message_map"):
+            asyncio.run(relay._send_sticker_to_tg(-100, 1, 10, out, "Ann", None))
+        self.assertTrue(sent[0][0].endswith(".tgs"), sent[0][0])
+        self.assertEqual(sent[0][1], source)
+        # a picture of Delta Chat's own stays what it is
+        self.assertIsNone(anim.original_of(self.source(moving_webp(32, 2), "own.webp")))
+        # a pack's smaller version of it still knows where it came from
+        smaller = moving_webp(48, 2)
+        anim._remember_smaller(blob, smaller)
+        self.assertTrue(anim.original_of(self.source(smaller, "small.webp")).endswith(".tgs"))
+
     def test_the_sweep_drops_the_unused_and_the_excess(self):
         os.makedirs(self.cache)
         for name, age in (("1-old.webp", anim.CACHE_TTL + 5), ("1-a.webp", 300), ("1-b.webp", 200), ("1-c.webp", 100)):
@@ -439,6 +568,46 @@ class TestRelayedStickers(AnimBase):
         with patch.object(anim, "run_worker", anim_fail), patch.object(anim, "cached", AsyncMock(return_value=(None, False))):
             self.group_update(webm(), animated=False, video=True)
         self.assertEqual(self.sent[0][1:3], ("Video", "sticker.webm"))
+
+    def test_a_slow_sticker_in_one_chat_does_not_fill_the_update_pool(self):
+        from telegram import Sticker, Update
+
+        def update(n, chat, sticker):
+            message = {"message_id": n, "date": int(time.time()), "chat": {"id": chat, "type": "supergroup", "title": "g"},
+                       "from": {"id": 5, "is_bot": False, "first_name": "Ann"}}
+            if sticker:
+                message["sticker"] = {"file_id": f"f{n}", "file_unique_id": f"AgAD{n}", "width": 512, "height": 512,
+                                      "is_animated": True, "is_video": False, "type": "regular", "file_size": 3}
+            else:
+                message["text"] = f"text {n}"
+            return Update.de_json({"update_id": n, "message": message}, MagicMock(defaults=None))
+
+        async def download(custom_path=None, **kw):
+            with open(custom_path, "wb") as f:
+                f.write(b"tgs")
+        tg_file = MagicMock()
+        tg_file.download_to_drive = download
+        order = []
+
+        def send(bot_, accid, chat, md):
+            order.append(md.text or md.viewtype)
+            return 500 + len(order)
+
+        async def go():
+            started = time.monotonic()
+            jobs = [tg_events.handle_tg_message(update(n, -100, True), MagicMock()) for n in range(1, 13)]
+            await asyncio.gather(*jobs)
+            return time.monotonic() - started
+        anim._slow_chats.clear()
+        self.addCleanup(anim._slow_chats.clear)
+        with patch.object(Sticker, "get_file", AsyncMock(return_value=tg_file)), patch("database.get_dc_chats", return_value=[132]), \
+             patch.object(bot, "dc_bot_instance", MagicMock()), patch.object(bot, "dc_accid", 1), \
+             patch.object(bot, "_dc_send_msg_with_stats", send), patch("tg_events._wait_for_global_dc_rate_limit", AsyncMock()), \
+             patch("tg_events.track_dc_outgoing"), patch("tg_events._is_rate_limited", return_value=False), \
+             patch.object(anim, "run_worker", FakeWorker(delay=2.0)), patch.object(anim, "RELAY_WAIT", 1.0):
+            took = asyncio.run(go())
+        self.assertEqual(len(order), 12)
+        self.assertLess(took, 1.0)           # before: 12 stickers x the wait, holding the chat lock and 12 update slots
 
     def test_a_static_sticker_is_not_touched(self):
         fake = FakeWorker()
@@ -633,13 +802,14 @@ class TestAnimatedPack(Base, AnimBase):
             self.assertEqual(zf.read("s/5.webp"), small)          # the small ones are not touched
 
     def test_150_over_the_limit_are_reduced_two_at_a_time(self):
-        fake = FakeWorker(blob=b"R" * 4000)
+        head = b"RIFF\x00\x00\x00\x00WEBP"
+        fake = FakeWorker()
         sizes = []
 
         async def convert(kind, src, dst, max_bytes=anim.MAX_BYTES):
             if kind == "webp":
                 sizes.append(max_bytes)
-                fake.blob = b"r" * min(max_bytes, 3999)
+                fake.blob = head + b"r" * (min(max_bytes, 3999) - len(head))
             else:
                 fake.blob = moving_webp(64, 3) + b"\0" * 4000
             return await fake(kind, src, dst, max_bytes)
@@ -664,6 +834,21 @@ class TestAnimatedPack(Base, AnimBase):
         with patch.object(anim, "run_worker", convert):
             res = self.build(PackClient(6), max_bytes=sp.XDC_OVERHEAD + 3 * 100_500)
         self.assertEqual(dict(res.notes), {"dropped": 3})
+
+    def test_previews_for_a_passing_fault_do_not_make_a_complete_pack(self):
+        def meta():
+            with open(os.path.join(self.root, "moving", "meta.json")) as f:
+                return json.load(f)
+        for code, expected_hash in ((-1, 0), (worker.EXIT_BAD, 5)):          # a timeout, a bad file
+            with self.subTest(code=code):
+                import shutil
+                shutil.rmtree(self.root, ignore_errors=True)
+                shutil.rmtree(anim.cache_root(), ignore_errors=True)
+                sp._inflight.clear(); sp._verified.clear()
+                with patch.object(anim, "run_worker", FakeWorker(delay=0, code=code)):
+                    res = self.build(PackClient(3))
+                self.assertEqual(dict(res.notes), {"previews": 3})
+                self.assertEqual(meta()["hash"], expected_hash)               # 0: Telegram never says "not modified"
 
     def test_an_app_built_under_another_limit_is_not_served(self):
         fake = FakeWorker(delay=0, blob=moving_webp(64, 3))

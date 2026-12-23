@@ -9,14 +9,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - **Animated and video stickers move in Delta Chat.** `.tgs` (Lottie) and `.webm` (VP9) stickers, both relayed ones (bridged groups, channel posts, userbot) and those of a sticker pack app, are converted to animated WebP of at most 250 KB and sent with viewtype Sticker; before, `.tgs` went out as it is (only some clients animate it), `.webm` as a video, and packs held a still preview. A sticker that cannot be converted goes out as before. Checked on a real chatmail relay with core 2.71.0: WebP, GIF and APNG sent as Sticker all arrive as Sticker, byte for byte (core does not recode that viewtype); WebP is chosen because it is the smallest and Android does not animate APNG.
-- `sticker_worker.py` (converter, one process per sticker: memory, CPU, output and wall-clock limits, lower priority, empty environment, `.tgs` inflated to 4 MB at most, no image assets, ffmpeg restricted to the Matroska reader and the VP9 decoder) and `sticker_anim.py` (2 slots for the whole bot, relayed stickers first, one conversion per sticker id, cache in `data/cache/sticker-anim/`: 30 days, 200 MB, failures remembered for a day).
-- Dependencies, hash-locked: `rlottie-python==1.3.8` (LGPL-2.1; rlottie is MIT) and `imageio-ffmpeg==0.8.2` (an ffmpeg 9.0 binary, GPL-3, run as a separate program; libvpx 1.17.0). Image: 258 MB -> 387 MB unpacked (+129 MB; ffmpeg 125 MB, rlottie 3 MB). The Home Assistant add-on installs `requirements.txt` and needs no change of its own.
+- `sticker_worker.py` (converter, one process per sticker) and `sticker_anim.py` (2 slots for the whole bot, relayed stickers first, one conversion per sticker id, cache in `data/cache/sticker-anim/`: 30 days, 200 MB; a sticker that cannot be converted is not tried again for a day, a timeout or a fault of the machine for 10 minutes).
+- `STICKER_PACK_DAILY_MB` (default 500): sticker packs sent to strangers have a daily budget of their own and no longer use up `PREVIEW_DAILY_MB`.
+- A converted sticker sent from Delta Chat back to Telegram goes there as the original `.tgs` or `.webm` (kept beside the cache, found by the SHA-256 of the WebP).
+
+### Security
+- The converter is **confined** before it reads anything: Landlock (read the Python installation and system libraries, write its own work directory, nothing else; no TCP, and no signals on kernels with ABI 6) and a seccomp filter (no sockets of any kind, no io_uring, ptrace, process memory, signals to others or changes of their limits). Where either is missing nothing is converted. Also: 512 MB of memory, 18 s CPU, 20 s wall clock, `nice`, no environment of the bot; the parent accepts only a plain WebP file from it (no link to the database can be planted).
+- The image builds **rlottie from Samsung/rlottie** `ea06d2f29b` (`build_rlottie.sh`), in place of the library of the `rlottie-python` wheel, which lacks the upstream fixes of 2026 (heap and stack overflows, self-referencing compositions, nesting limits). One upstream limit is raised: the content budget of `34465a9` (15000) silently left parts of 144 of 322 real Telegram animations undrawn; with 4000000 all 322 render pixel for pixel as with the old library. No render threads and no picture loader. **The Home Assistant add-on still uses the library of the wheel** until its Dockerfile runs `build_rlottie.sh`.
+- rlottie gets the JSON that was checked, re-serialised: a repeated key could smuggle an image past the check. A `.tgs` is inflated to 4 MB at most; ffmpeg may only use its Matroska reader and VP9 decoder.
+- Dependencies, hash-locked: `rlottie-python==1.3.8` (LGPL-2.1; rlottie is MIT) and `imageio-ffmpeg==0.8.2` (an ffmpeg 9.0 binary, GPL-3, run as a separate program; libvpx 1.17.0). Image: 258 MB -> 385 MB unpacked (+127 MB, mostly ffmpeg). The Dockerfile gets a build stage for rlottie.
 - `STICKER_ANIMATION=0` switches the conversion off.
 - `MAX_STICKER_PACK_SIZE_MB` (default 20): the size limit of a sticker pack app, separate from `MAX_ATTACHMENT_SIZE_MB` (other attachments are not affected; the smaller of the two counts). Relays accept messages of very different sizes and a larger one is never delivered.
 
 ### Changed
 - `APP_FORMAT` 5: cached sticker packs are rebuilt on the next request. A cached app is also rebuilt when the pack limit it was built under differs from the current one, so an app built under a larger limit is never served.
 - A sticker pack counts as sent (☑️) only when the core reports the message delivered; if the mail server refuses it the reaction is ❌ with the reason, and after 10 minutes without an answer the sender is told. The message state is read with growing pauses, about 45 reads at the very most per pack sent.
+- A relayed sticker waits 5 s at most for its conversion, and not at all while other messages of its chat wait behind it (or for a minute after that chat ran out of patience): one chat's stickers cannot fill the Telegram update pool and stop the other chats. A relayed sticker that a pack already has queued moves up.
 - Over the limit, only the animations larger than their share of it are re-encoded (lower quality, frame rate and size, still moving, timing kept), so that all of them fit; before, a pack over the attachment limit lost its animation to a 256 px still or lost stickers. Stickers are left out only when that is not enough. The reply says how many were reduced.
 
 ### Load
@@ -31,7 +39,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   | pack of 120 `.webm` | 36 s | 69.1 s | 91 MB | 24.9 MB, p50 210 KB, max 249 KB, no still previews |
   | the same pack again, stickers cached | 0.0 s | 0 s | | |
 
-  Before (previews only, `STICKER_ANIMATION=0`): 0.1 s and no converter for the pack of 120, nothing for a relayed sticker. The event loop's worst lag during conversion was 10 ms.
+  Before (previews only, `STICKER_ANIMATION=0`): 0.1 s and no converter for the pack of 120, nothing for a relayed sticker. The event loop's worst lag during conversion was 22 ms. Measured again with the confinement, the built rlottie and the 512 MB limit: the same output sizes, no sticker failed, peak converter RSS 94 MB.
 - At the default pack limit of 20 MB (same setup, 120 stickers): the 120 `.tgs` pack is 18.4 MB with all 120 stickers, 98 of them reduced (p50 153 KB, max 179 KB; mostly 256-384 px at 12-15 frames/s, 7 at the lowest 192 px / 10), 47 s wall and 92 s of converter CPU (without a limit: 24.7 MB, 28 s, 55 s). The 120 `.webm` pack: 18.5 MB, all 120, 96 reduced, 53 s, 103 s.
 
 ## [2.42.4] - 2026-12-19

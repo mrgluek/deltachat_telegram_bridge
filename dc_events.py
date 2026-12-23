@@ -95,8 +95,12 @@ def _env_mb(name: str, default: int) -> int:
 
 
 PREVIEW_DAILY_BYTES = _env_mb("PREVIEW_DAILY_MB", 1024) * 1024 * 1024
+# Sticker packs have their own: at up to 20 MB each, one stranger could otherwise use up the preview budget of all
+STICKER_PACK_DAILY_BYTES = _env_mb("STICKER_PACK_DAILY_MB", 500) * 1024 * 1024
 _preview_bytes = collections.deque()   # (monotonic time, bytes)
 _preview_privileged = contextvars.ContextVar("preview_privileged", default=False)
+_pack_bytes = collections.deque()      # (monotonic time, bytes) of sticker packs sent to strangers
+_counting_as_pack = contextvars.ContextVar("counting_as_pack", default=False)
 
 
 class _PreviewBudgetExceeded(Exception):
@@ -130,6 +134,29 @@ def _count_preview_bytes(path) -> None:
     with _preview_budget_lock:
         _preview_bytes.append((time.monotonic(), size))
         _preview_bytes_total += size
+
+
+def _pack_bytes_today() -> int:
+    """At most a few dozen entries (the budget divided by the size of a pack), so they are simply summed."""
+    with _preview_budget_lock:
+        now = time.monotonic()
+        while _pack_bytes and now - _pack_bytes[0][0] >= 86400:
+            _pack_bytes.popleft()
+        return sum(size for _, size in _pack_bytes)
+
+
+def _reserve_pack_bytes(path) -> bool:
+    """_reserve_preview_bytes for a sticker pack, against STICKER_PACK_DAILY_BYTES."""
+    try:
+        size = os.path.getsize(path)
+    except (OSError, TypeError):
+        return True
+    used = _pack_bytes_today()
+    with _preview_budget_lock:
+        if used + size > STICKER_PACK_DAILY_BYTES:
+            return False
+        _pack_bytes.append((time.monotonic(), size))
+        return True
 
 
 def _reserve_preview_bytes(path) -> bool:
@@ -259,7 +286,8 @@ def _limit_preview_work(func):
 async def _send_preview_reply(bot, accid, chat_id, msg_data):
     import bot as _bot_module
     if getattr(msg_data, "file", None) and not _preview_privileged.get():
-        if not _reserve_preview_bytes(msg_data.file):
+        reserve = _reserve_pack_bytes if _counting_as_pack.get() else _reserve_preview_bytes
+        if not reserve(msg_data.file):
             raise _PreviewBudgetExceeded()
     await _wait_for_global_dc_rate_limit()
     return await asyncio.to_thread(_bot_module._dc_send_msg_with_stats, bot, accid, chat_id, msg_data)
@@ -506,6 +534,7 @@ async def _async_handle_sticker_pack(bot, accid: int, dc_chat_id: int, name: str
     import bot as _bot_module
     import sticker_packs
     _preview_privileged.set(bool(privileged))
+    _counting_as_pack.set(True)
     status_id = None
 
     async def areact(*args):
@@ -520,7 +549,7 @@ async def _async_handle_sticker_pack(bot, accid: int, dc_chat_id: int, name: str
     try:
         if not privileged:
             # the same stranger budgets as the post previews, checked before any Telegram call or download
-            if _preview_bytes_today() >= PREVIEW_DAILY_BYTES or not allow_command_reply():
+            if _pack_bytes_today() >= STICKER_PACK_DAILY_BYTES or not allow_command_reply():
                 logger.info(f"Sticker pack {name}: stranger budget used up; not converting")
                 await areact(bot, accid, dc_msg_id, "⛔")
                 return

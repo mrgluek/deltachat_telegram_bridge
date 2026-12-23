@@ -73,6 +73,15 @@ class TestContainerHardening(unittest.TestCase):
             self.assertIn(pkg, build)
         self.assertGreaterEqual(build.count("--hash=sha256:"), 3)
 
+    def test_rlottie_is_built_from_a_pinned_commit_into_a_pinned_base_image(self):
+        d = (ROOT / "Dockerfile").read_text()
+        for line in re.findall(r"(?m)^FROM .*$", d):
+            self.assertRegex(line, r"^FROM python:[\w.\-]+@sha256:[0-9a-f]{64}( AS \w+)?$")
+        self.assertIn("COPY --from=rlottie", d)
+        script = (ROOT / "build_rlottie.sh").read_text()
+        self.assertRegex(script, r"(?m)^RLOTTIE_COMMIT=[0-9a-f]{40}$")
+        self.assertIn('test "$(git -C "$work" rev-parse HEAD)" = "$RLOTTIE_COMMIT"', script)
+
     def test_ci_installs_the_way_the_dockerfile_does(self):
         ci = (ROOT / ".github" / "workflows" / "tests.yml").read_text()
         self.assertIn("--require-hashes -r build-requirements.txt", ci)

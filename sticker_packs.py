@@ -604,15 +604,18 @@ def _unlink(path) -> None:
 
 
 async def _fetch_sticker(client, doc, kind: str, dest: str, sem: asyncio.Semaphore, job: Job):
-    """One sticker of the set. Returns (bytes or None when it failed, True if they are an animated WebP).
+    """One sticker of the set. Returns (bytes or None when it failed, True if they are an animated WebP,
+    True if the conversion failed for now only, so that the pack is worth building again).
     An animated or video sticker: the converted one from the cache (no download), else its file converted
     (sticker_anim), else the preview Telegram stores for it."""
     try:
+        later = False
         if kind != "static" and sticker_anim.enabled():
             blob = await _animated(client, doc, kind, dest, sem, job)
             if blob:
-                return blob, True
-        return await _download_one(client, doc, kind, dest, sem, job), False
+                return blob, True, False
+            later = (await sticker_anim.cached(f"ub-{getattr(doc, 'id', None)}"))[1] != "bad"
+        return await _download_one(client, doc, kind, dest, sem, job), False, later
     finally:
         job.done += 1
 
@@ -731,7 +734,7 @@ async def _run_job(client, name: str, root: str, job: Job, privileged: bool, max
 
             def read_items():
                 items, failed = [], 0
-                for (blob, animated), emoji in zip(blobs, emojis):
+                for (blob, animated, _), emoji in zip(blobs, emojis):
                     it = (_Item(blob, "webp", animated=True) if animated else _normalise(blob)) if blob else None
                     if it is None:
                         failed += 1
@@ -748,16 +751,16 @@ async def _run_job(client, name: str, root: str, job: Job, privileged: bool, max
                 notes.append(("reduced", reduced))
             kept, more = await asyncio.to_thread(_build_package, out, title, items, max_bytes, thumb_item, {"name": key, "build": build})
             notes += more
-            previews = sum(1 for k, (b, animated) in zip(kinds, blobs) if k != "static" and b and not animated)
+            previews = sum(1 for k, (b, animated, _) in zip(kinds, blobs) if k != "static" and b and not animated)
             if previews:
                 notes.append(("previews", previews))
             if failed:
                 notes.append(("failed", failed))
             result = PackResult(path=out, title=title, name=name, count=kept, total=int(getattr(sset, "count", len(docs)) or len(docs)),
                                 hash=set_hash, notes=notes, build=build)
-            # A pack with missing stickers is stored with hash 0: Telegram never answers "not modified" for it,
+            # A pack with missing stickers, or with previews for a conversion that may work later, is stored with hash 0: Telegram never answers "not modified" for it,
             # so the next request after SET_VERIFY_TTL builds it again instead of keeping the hole for days.
-            complete = not failed
+            complete = not failed and not any(later for _, _, later in blobs)
             result = await asyncio.to_thread(_store, root, key, result, out, set_hash if complete else 0, max_bytes)
             await asyncio.to_thread(_evict_cache, root, os.path.dirname(result.path))
             if complete:
