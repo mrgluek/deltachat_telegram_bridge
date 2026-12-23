@@ -13,6 +13,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - The sticker pack cache now keeps unused packs for **30 days** (was 3) and up to **1 GB** (was 300 MB). A pack that had left the cache could no longer send a real sticker from the apps already in chats, because a rebuild is a new build. The data directory may therefore grow by about 700 MB more than before. The per-sticker converted cache is unchanged.
 
+### Fixed
+- Older builds of an updated set are removed when the new one is stored; they could never be served again but took room in the cache.
+- The cache sweep removes `.work-*` directories older than an hour (left by a restart) and the directory of a set whose last build is gone, and an entry that vanishes mid-sweep no longer ends the sweep.
+
 ## [2.43.0] - 2026-12-23
 
 ### Added

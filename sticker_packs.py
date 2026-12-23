@@ -17,10 +17,12 @@ What runs how often (the load gate; production is a handful of users, a pack is 
     jobs running and MAX_QUEUED_JOBS waiting; strangers share MAX_BUILDS_PER_HOUR builds an hour.
     Image processing and zipping run in one worker thread per job, not on the event loop. No database
     or config read happens anywhere in the per-sticker path.
-  - the cache is a directory per set (cache/stickers/<name>/<hash>/), swept when a job starts: entries
-    unused for CACHE_TTL (STICKER_PACK_CACHE_DAYS) are deleted, and the total is capped at CACHE_MAX_BYTES
-    (STICKER_PACK_CACHE_MB). The sweep runs in a worker thread and only stats the entries, it opens none;
-    nothing else walks the cache (a request or a tap reads the meta.json of one set).
+  - the cache is a directory per set (cache/stickers/<name>/<hash>/) holding its newest build only, swept
+    once at the end of each pack build (there is no timer, so the age limit applies at the next build):
+    entries unused for CACHE_TTL (STICKER_PACK_CACHE_DAYS) are deleted, the total is capped at
+    CACHE_MAX_BYTES (STICKER_PACK_CACHE_MB), a set without builds is removed, and so are .work-* dirs older
+    than WORK_TTL. The sweep runs in a worker thread and only lists and stats, it opens no file; nothing
+    else walks the cache (a request or a tap reads the meta.json of one set).
 
 Taps (2.42.0), what runs how often: one status update per tap in, one Sticker message and one ack out. Per
   update: one RPC to read it, then (only for a sticker request) one to read the app message, one zip read
@@ -94,6 +96,7 @@ MAX_LOOKUPS_PER_HOUR = 60          # GetStickerSet calls strangers share (not co
 NEGATIVE_TTL = 600                 # a set that does not exist is not asked for again for this long
 MAX_WAITERS = 5                    # requests that may wait on one job (each one sends status messages)
 JOB_TIMEOUT = 1200.0
+WORK_TTL = 3600                    # a .work-* dir this old was left by a restart (a job ends after JOB_TIMEOUT)
 ICON_SIZE = 128
 SHRINK_DIM = 256                   # when the package is too big the stickers are re-encoded to this size
 XDC_OVERHEAD = 128 * 1024          # html, js, css, icon, manifest
@@ -490,43 +493,87 @@ def _evict_cache(root: str, keep: Optional[str] = None) -> None:
 
 def _evict_cache_locked(root: str, keep: Optional[str] = None) -> None:
     """Delete hash directories unused for CACHE_TTL, then the least recently used ones until the
-    cache fits CACHE_MAX_BYTES. `keep` (a hash directory) is never deleted."""
+    cache fits CACHE_MAX_BYTES; `keep` (a hash directory) is never deleted. A set left without a build
+    is removed, as are old .work-* directories. An entry that cannot be read is skipped."""
     try:
-        dirs = []
-        for key in os.scandir(root):
-            if not key.is_dir(follow_symlinks=False):
-                continue
-            for h in os.scandir(key.path):
-                if h.is_dir(follow_symlinks=False):
-                    size = sum(e.stat().st_size for e in os.scandir(h.path) if e.is_file(follow_symlinks=False))
-                    dirs.append((h.stat().st_mtime, size, h.path))
+        top = list(os.scandir(root))
     except OSError:
         return
-    keep = os.path.abspath(keep) if keep else None
     now = time.time()
+    dirs, builds = [], {}          # builds: set directory -> how many of its hash directories remain
+    for key in top:
+        try:
+            if not key.is_dir(follow_symlinks=False):
+                continue
+            if key.name.startswith(".work-"):
+                if now - key.stat(follow_symlinks=False).st_mtime > WORK_TTL:
+                    shutil.rmtree(key.path, ignore_errors=True)
+                continue
+            hashes = [h for h in os.scandir(key.path) if h.is_dir(follow_symlinks=False)]
+        except OSError:
+            continue
+        builds[key.path] = len(hashes)
+        for h in hashes:
+            try:
+                size = sum(e.stat().st_size for e in os.scandir(h.path) if e.is_file(follow_symlinks=False))
+                dirs.append((h.stat().st_mtime, size, h.path, key.path))
+            except OSError:
+                continue
+    keep = os.path.abspath(keep) if keep else None
     total = sum(d[1] for d in dirs)
-    for mtime, size, path in sorted(dirs):
+    for mtime, size, path, set_dir in sorted(dirs):
         if keep and os.path.abspath(path) == keep:
             continue
         if now - mtime > CACHE_TTL or total > CACHE_MAX_BYTES:
             shutil.rmtree(path, ignore_errors=True)
             total -= size
+            if not os.path.lexists(path):
+                builds[set_dir] -= 1
+    for set_dir, left in builds.items():
+        if not left:
+            _remove_set_dir(set_dir)
+
+
+def _remove_set_dir(set_dir: str) -> None:
+    """A set with no build left: its meta.json names nothing."""
+    for name in ("meta.json", "meta.json.tmp"):
+        _unlink(os.path.join(set_dir, name))
+    try:
+        os.rmdir(set_dir)          # only if nothing else is in it
+    except OSError:
+        pass
+
+
+def _remove_other_builds(set_dir: str, hdir: str, fname: str) -> None:
+    """meta.json names one build: the others can never be served again and would only take room."""
+    try:
+        for e in os.scandir(set_dir):
+            if e.name != hdir and e.is_dir(follow_symlinks=False):
+                shutil.rmtree(e.path, ignore_errors=True)
+        for e in os.scandir(os.path.join(set_dir, hdir)):
+            if e.name != fname and e.is_file(follow_symlinks=False):      # the same hash under an older title
+                _unlink(e.path)
+    except OSError as e:
+        logger.info(f"Could not remove old sticker pack builds: {type(e).__name__}")
 
 
 def _store(root: str, key: str, res: PackResult, built_path: str, meta_hash: Optional[int] = None, limit: Optional[int] = None) -> PackResult:
-    """Move a freshly built .xdc into its cache slot and write meta.json."""
+    """Move a freshly built .xdc into its cache slot, write meta.json and drop the set's older builds."""
     hdir = re.sub(r"[^0-9A-Za-z_-]", "_", str(res.hash))
     fname = safe_filename(res.title, key)
-    dest_dir = os.path.join(_entry_dir(root, key), hdir)
-    os.makedirs(dest_dir, exist_ok=True)
-    dest = os.path.join(dest_dir, fname)
-    os.replace(built_path, dest)
-    meta = {"hash": res.hash if meta_hash is None else meta_hash, "title": res.title, "name": res.name, "count": res.count, "total": res.total,
-            "notes": res.notes, "dir": hdir, "file": fname, "app_format": APP_FORMAT, "build": res.build, "limit": limit}
-    tmp = os.path.join(_entry_dir(root, key), "meta.json.tmp")
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(meta, f)
-    os.replace(tmp, os.path.join(_entry_dir(root, key), "meta.json"))
+    set_dir = _entry_dir(root, key)
+    dest_dir = os.path.join(set_dir, hdir)
+    with _evict_lock:      # a sweep of another job must not remove the set directory while it is being filled
+        os.makedirs(dest_dir, exist_ok=True)
+        dest = os.path.join(dest_dir, fname)
+        os.replace(built_path, dest)
+        meta = {"hash": res.hash if meta_hash is None else meta_hash, "title": res.title, "name": res.name, "count": res.count, "total": res.total,
+                "notes": res.notes, "dir": hdir, "file": fname, "app_format": APP_FORMAT, "build": res.build, "limit": limit}
+        tmp = os.path.join(set_dir, "meta.json.tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(meta, f)
+        os.replace(tmp, os.path.join(set_dir, "meta.json"))
+        _remove_other_builds(set_dir, hdir, fname)
     res.path = dest
     return res
 
