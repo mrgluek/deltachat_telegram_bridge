@@ -30,6 +30,7 @@ from typing import Optional
 
 import database
 import imaging
+import sticker_anim
 
 from security import retry_async
 from rpc_proxy import _get_download_semaphore
@@ -189,6 +190,35 @@ def _sticker_file_info(is_animated: bool, is_video: bool) -> tuple[str, str]:
     if is_animated:
         return "sticker.tgs", "Sticker"
     return "sticker.webp", "Sticker"
+
+
+async def _animate_sticker(path, file_name: str, viewtype: str, sticker_id) -> tuple:
+    """A downloaded .tgs or .webm sticker as an animated WebP sent as a sticker (2.43.0): returns
+    (path, file name, viewtype). On any failure, a full converter queue or a result over 250 KB the three
+    arguments come back unchanged and the sticker goes out as before. `sticker_id` (`bot-<file_unique_id>` or
+    `ub-<document id>`) names it in the cache. The caller owns the returned path and deletes it."""
+    if not path or not sticker_id or not os.path.isfile(path):
+        return path, file_name, viewtype
+    converted = await sticker_anim.relay_file(path, str(sticker_id))
+    if not converted:
+        return path, file_name, viewtype
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+    return converted, "sticker.webp", "Sticker"
+
+
+def _bot_sticker_id(tg_file) -> str:
+    """Cache id of a python-telegram-bot Sticker."""
+    uid = getattr(tg_file, "file_unique_id", None)
+    return f"bot-{uid}" if isinstance(uid, str) and uid else ""
+
+
+def _userbot_sticker_id(msg) -> str:
+    """Cache id of the sticker document of a Telethon message; sticker packs use the same ids."""
+    doc_id = getattr(getattr(msg, "document", None) or getattr(getattr(msg, "media", None), "document", None), "id", None)
+    return f"ub-{doc_id}" if isinstance(doc_id, int) else ""
 
 
 def _userbot_sticker_info(msg) -> tuple[str, str] | None:

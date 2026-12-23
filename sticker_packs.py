@@ -27,8 +27,11 @@ Taps (2.42.0), what runs how often: one status update per tap in, one Sticker me
   chat per minute, TAP_GLOBAL all chats. Delta Chat does not tell the bot who sent a status update, so
   there is no per-sender limit: the per-chat one is the one that bounds a group.
 
-Animated (.tgs) and video (.webm) stickers are not rendered (that would need a Lottie player in
-every pack); they are included as the static preview Telegram stores for them, and the user is told.
+Animated (.tgs) and video (.webm) stickers are converted to animated WebP of at most 250 KB each
+(2.43.0, sticker_anim.py: cached per sticker, its own process, CONVERT_PARALLEL at once for the whole
+bot, relayed stickers go first). Per animated sticker of a pack not in that cache: one download of the
+sticker file and one conversion; one that fails or does not fit is included as the static preview
+Telegram stores for it (one more download) and the user is told.
 """
 import asyncio
 import collections
@@ -46,6 +49,7 @@ import unicodedata
 import zipfile
 
 import imaging
+import sticker_anim
 from dataclasses import dataclass, field
 from typing import List, Optional
 from weakref import WeakKeyDictionary
@@ -61,8 +65,8 @@ PER_USER_REQUESTS = 3              # per contact ...
 PER_USER_WINDOW = 600              # ... in this many seconds
 MAX_BUILDS_PER_HOUR = 20           # cache-miss builds strangers share (the owner and sub-admins are exempt)
 SET_VERIFY_TTL = 600               # a cached pack is revalidated with Telegram at most this often
-APP_FORMAT = 4                     # bump when the generated app changes; a cache entry of another format is a miss
-                                   # (1 = 2.41.0, no webxdc.js; 2 = 2.41.1; 3 = 2.42.0, pack.json and the bot-sent sticker; 4 = 2.42.1, 10 s wait)
+APP_FORMAT = 5                     # bump when the generated app changes; a cache entry of another format is a miss
+                                   # (1 = 2.41.0, no webxdc.js; 2 = 2.41.1; 3 = 2.42.0, pack.json and the bot-sent sticker; 4 = 2.42.1, 10 s wait; 5 = 2.43.0, moving stickers)
 CACHE_TTL = 3 * 86400              # an unused cache entry is deleted after this (the minimum promised is 24 h)
 CACHE_MAX_BYTES = 300 * 1024 * 1024
 STICKER_MAX_BYTES = 1024 * 1024    # a single downloaded sticker (Telegram's own limit is 512 KB)
@@ -267,6 +271,7 @@ class _Item:
     data: bytes
     ext: str
     emoji: str = ""
+    animated: bool = False         # an animated WebP of our own converter: never re-encoded with Pillow here
 
 
 def _normalise(data: bytes) -> Optional[_Item]:
@@ -291,6 +296,8 @@ def _normalise(data: bytes) -> Optional[_Item]:
 
 
 def _shrink(item: _Item) -> _Item:
+    if item.animated:
+        return item                # shrunk before, by the converter (_shrink_animated): this would keep one frame
     try:
         from PIL import Image
         with Image.open(io.BytesIO(item.data)) as im:
@@ -340,14 +347,30 @@ def _write_xdc(path: str, title: str, items: List[_Item], icon_src: Optional[_It
     return os.path.getsize(path)
 
 
+async def _shrink_animated(items: List[_Item], limit: int) -> bool:
+    """When the pack is over the limit, re-encode its animated stickers smaller (one at a time, through the
+    converter). True if any became smaller."""
+    if sum(len(i.data) for i in items) + XDC_OVERHEAD <= limit:
+        return False
+    shrunk = False
+    for item in items:
+        if item.animated:
+            small = await sticker_anim.shrink(item.data)
+            if small and len(small) < len(item.data):
+                item.data, shrunk = small, True
+    return shrunk
+
+
 def _build_package(path: str, title: str, items: List[_Item], limit: int, icon_src: Optional[_Item] = None, ident: Optional[dict] = None) -> tuple:
     """Write the .xdc. Returns (kept item count, notes). Over the limit the stickers are re-encoded
     smaller first, then the last ones are dropped."""
     notes = []
     total = sum(len(i.data) for i in items) + XDC_OVERHEAD
     if total > limit:
-        items = [_shrink(i) for i in items]
-        notes.append(("shrunk", SHRINK_DIM))
+        smaller = [_shrink(i) for i in items]
+        if any(a is not b for a, b in zip(smaller, items)):
+            notes.append(("shrunk", SHRINK_DIM))
+        items = smaller
         total = sum(len(i.data) for i in items) + XDC_OVERHEAD
         kept = len(items)
         while kept > 1 and total > limit:
@@ -549,11 +572,46 @@ def _unlink(path) -> None:
         pass
 
 
-async def _download_one(client, doc, kind: str, dest: str, sem: asyncio.Semaphore, job: Job):
-    """One sticker (or the preview of an animated one). Returns its bytes, or None when it failed."""
+async def _fetch_sticker(client, doc, kind: str, dest: str, sem: asyncio.Semaphore, job: Job):
+    """One sticker of the set. Returns (bytes or None when it failed, True if they are an animated WebP).
+    An animated or video sticker: the converted one from the cache (no download), else its file converted
+    (sticker_anim), else the preview Telegram stores for it."""
+    try:
+        if kind != "static" and sticker_anim.enabled():
+            blob = await _animated(client, doc, kind, dest, sem, job)
+            if blob:
+                return blob, True
+        return await _download_one(client, doc, kind, dest, sem, job), False
+    finally:
+        job.done += 1
+
+
+async def _animated(client, doc, kind: str, dest: str, sem: asyncio.Semaphore, job: Job) -> Optional[bytes]:
+    doc_id = getattr(doc, "id", None)
+    if not isinstance(doc_id, int):
+        return None
+    key = f"ub-{doc_id}"           # the same id as a relayed sticker (media._userbot_sticker_id)
+    good, failed = await sticker_anim.cached(key)
+    if not good:
+        if failed:
+            return None
+        src = dest + (".tgs" if kind == "animated" else ".webm")
+        try:
+            if not await _download_one(client, doc, "static", src, sem, job, keep=True):
+                return None
+            good = await sticker_anim.convert("tgs" if kind == "animated" else "webm", src, key)
+        finally:
+            await asyncio.shield(asyncio.to_thread(_unlink, src))
+    if not good:
+        return None
+    return await asyncio.to_thread(_read_download, good)
+
+
+async def _download_one(client, doc, kind: str, dest: str, sem: asyncio.Semaphore, job: Job, keep: bool = False):
+    """The sticker file (kind "static": the document itself) or the preview of an animated one. Returns its
+    bytes, or None when it failed. `keep` leaves the file at `dest` for the caller to delete."""
     size = getattr(doc, "size", 0)
     if kind == "static" and isinstance(size, int) and size > STICKER_MAX_BYTES:
-        job.done += 1
         return None
     async with sem:
         try:
@@ -576,8 +634,8 @@ async def _download_one(client, doc, kind: str, dest: str, sem: asyncio.Semaphor
             logger.info(f"Sticker download failed in set {job.key}: {type(e).__name__}")
             return None
         finally:
-            job.done += 1
-            await asyncio.shield(asyncio.to_thread(_unlink, dest))
+            if not keep:
+                await asyncio.shield(asyncio.to_thread(_unlink, dest))
 
 
 async def _run_job(client, name: str, root: str, job: Job, privileged: bool, max_bytes: int) -> PackResult:
@@ -627,7 +685,7 @@ async def _run_job(client, name: str, root: str, job: Job, privileged: bool, max
         try:
             kinds = [_kind(d) for d in docs]
             thumb_item = await _download_set_thumb(client, name, sset, dl_sem)
-            tasks = [asyncio.ensure_future(_download_one(client, d, k, os.path.join(work, f"{i}.bin"), dl_sem, job))
+            tasks = [asyncio.ensure_future(_fetch_sticker(client, d, k, os.path.join(work, f"{i}.bin"), dl_sem, job))
                      for i, (d, k) in enumerate(zip(docs, kinds))]
             try:
                 blobs = await asyncio.gather(*tasks)
@@ -640,10 +698,10 @@ async def _run_job(client, name: str, root: str, job: Job, privileged: bool, max
             out = os.path.join(work, "pack.xdc")
             build = secrets.token_hex(8)      # tells this build from a later one of the same set (the stickers may have moved)
 
-            def work_thread():
+            def read_items():
                 items, failed = [], 0
-                for blob, emoji in zip(blobs, emojis):
-                    it = _normalise(blob) if blob else None
+                for (blob, animated), emoji in zip(blobs, emojis):
+                    it = (_Item(blob, "webp", animated=True) if animated else _normalise(blob)) if blob else None
                     if it is None:
                         failed += 1
                         continue
@@ -651,12 +709,14 @@ async def _run_job(client, name: str, root: str, job: Job, privileged: bool, max
                     items.append(it)
                 if not items:
                     raise StickerPackError("None of the stickers could be downloaded.")
-                kept, more = _build_package(out, title, items, max_bytes, thumb_item, {"name": key, "build": build})
-                return kept, more, failed
+                return items, failed
 
-            kept, more, failed = await asyncio.to_thread(work_thread)
-            notes += more
-            previews = sum(1 for k, b in zip(kinds, blobs) if k != "static" and b)
+            items, failed = await asyncio.to_thread(read_items)
+            if await _shrink_animated(items, max_bytes):
+                notes.append(("shrunk", SHRINK_DIM))
+            kept, more = await asyncio.to_thread(_build_package, out, title, items, max_bytes, thumb_item, {"name": key, "build": build})
+            notes += [n for n in more if not (n[0] == "shrunk" and n in notes)]
+            previews = sum(1 for k, (b, animated) in zip(kinds, blobs) if k != "static" and b and not animated)
             if previews:
                 notes.append(("previews", previews))
             if failed:
@@ -724,7 +784,7 @@ def describe_notes(res: PackResult) -> List[str]:
     lines = []
     for kind, n in res.notes:
         if kind == "previews":
-            lines.append(f"{n} animated or video stickers are shown as a still preview.")
+            lines.append(f"{n} animated or video stickers could not be converted and are shown as a still preview.")
         elif kind == "shrunk":
             lines.append(f"The stickers were reduced to {n} px to fit the attachment limit.")
         elif kind == "dropped":

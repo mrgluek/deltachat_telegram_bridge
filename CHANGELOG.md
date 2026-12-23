@@ -5,6 +5,32 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.43.0] - 2026-12-23
+
+### Added
+- **Animated and video stickers move in Delta Chat.** `.tgs` (Lottie) and `.webm` (VP9) stickers, both relayed ones (bridged groups, channel posts, userbot) and those of a sticker pack app, are converted to animated WebP of at most 250 KB and sent with viewtype Sticker; before, `.tgs` went out as it is (only some clients animate it), `.webm` as a video, and packs held a still preview. A sticker that cannot be converted goes out as before. Checked on a real chatmail relay with core 2.71.0: WebP, GIF and APNG sent as Sticker all arrive as Sticker, byte for byte (core does not recode that viewtype); WebP is chosen because it is the smallest and Android does not animate APNG.
+- `sticker_worker.py` (converter, one process per sticker: memory, CPU, output and wall-clock limits, lower priority, empty environment, `.tgs` inflated to 4 MB at most, no image assets, ffmpeg restricted to the Matroska reader and the VP9 decoder) and `sticker_anim.py` (2 slots for the whole bot, relayed stickers first, one conversion per sticker id, cache in `data/cache/sticker-anim/`: 30 days, 200 MB, failures remembered for a day).
+- Dependencies, hash-locked: `rlottie-python==1.3.8` (LGPL-2.1; rlottie is MIT) and `imageio-ffmpeg==0.8.2` (an ffmpeg 9.0 binary, GPL-3, run as a separate program; libvpx 1.17.0). Image: 258 MB -> 387 MB unpacked (+129 MB; ffmpeg 125 MB, rlottie 3 MB). The Home Assistant add-on installs `requirements.txt` and needs no change of its own.
+- `STICKER_ANIMATION=0` switches the conversion off.
+
+### Changed
+- `APP_FORMAT` 5: cached sticker packs are rebuilt on the next request. A pack with moving stickers is several times larger than one with previews; `MAX_ATTACHMENT_SIZE_MB` and the shrink-then-drop logic apply as before (animated stickers are shrunk by the converter and keep moving).
+
+### Load
+- What runs how often: one converter process per animated or video sticker that is not in the cache (a relayed message or a pack entry), at most 2 at a time for the whole bot, one conversion per sticker id however many ask; a cache hit is one file lookup and copy. No timer, no database or config read in the path; the cache is swept at most every 10 minutes, after a conversion. A test with 150 stickers and 600 requests makes 150 conversions, never more than 2 at once; a 150-sticker pack costs 150 downloads, 150 conversions and no preview download, a rebuilt one none of either.
+- Measured in the release image with `--cpus 2 --memory 2g`, no network, on an Apple M4 Max (arm64; **not** measured on the production x86 host), stickers from real Telegram animations (tdesktop, Telegram-iOS), 120 per pack:
+
+  | | wall | CPU of converters | peak converter RSS | result |
+  |---|---|---|---|---|
+  | one `.tgs` (median / largest file) | 0.5 / 0.5 s | 0.5 / 0.5 s | 73 MB | 218 / 248 KB |
+  | one `.webm` (median / largest file) | 0.6 / 0.6 s | 0.6 / 0.7 s | 91 MB | 236 / 249 KB |
+  | pack of 120 `.tgs` | 28 s | 54.5 s | 80 MB | 24.7 MB, p50 215 KB, max 248 KB, no still previews |
+  | pack of 120 `.webm` | 36 s | 69.1 s | 91 MB | 24.9 MB, p50 210 KB, max 249 KB, no still previews |
+  | the same pack again, stickers cached | 0.0 s | 0 s | | |
+
+  Before (previews only, `STICKER_ANIMATION=0`): 0.1 s and no converter for the pack of 120, nothing for a relayed sticker. The event loop's worst lag during conversion was 10 ms.
+- A full pack is about 25 MB (31 MB at the worst case of 120 stickers of 250 KB) instead of a few MB. A test relay (chatmail.uk) accepted a 31 MB attachment and did not take a 40 MB one.
+
 ## [2.42.4] - 2026-12-19
 
 ### Changed

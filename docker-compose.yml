@@ -44,6 +44,7 @@ services:
       - PREVIEW_DAILY_MB=${PREVIEW_DAILY_MB:-1024}
       - DISPLAY_NAME=${DISPLAY_NAME:-}
       - STATUS_TEXT=${STATUS_TEXT:-}
+      - STICKER_ANIMATION=${STICKER_ANIMATION:-1}
     deploy:
       resources:
         limits:

@@ -98,6 +98,9 @@ class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = os.path.join(self.tmp.name, "cache", "stickers")
+        anim_cache = patch.object(sp.sticker_anim, "cache_root", lambda: os.path.join(self.tmp.name, "cache", "sticker-anim"))
+        anim_cache.start()      # never the real data directory: a failure marker would outlive the test
+        self.addCleanup(anim_cache.stop)
         sp._inflight.clear()
         sp._verified.clear()
         sp._user_requests.clear()

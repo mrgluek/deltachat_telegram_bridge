@@ -71,6 +71,8 @@ from caching import (
 from formatting import parse_tg_target, _format_telegram_entities, _truncate, _format_poll_text, _group_sender_name
 from media import (
     _sticker_file_info,
+    _animate_sticker,
+    _bot_sticker_id,
     _extract_public_tg_post,
     _download_image_url,
     _download_via_userbot,
@@ -689,6 +691,9 @@ async def handle_tg_channel_post(update: Update, context: ContextTypes.DEFAULT_T
             local_file_path = None
             formatted_msg += f"\n\n[Failed to download media: {file_name}]"
 
+    if dc_viewtype and local_file_path:
+        local_file_path, file_name, dc_viewtype = await _animate_sticker(local_file_path, file_name, dc_viewtype, _bot_sticker_id(tg_file))
+
     try:
         msg_data = FileMsgData(text=formatted_msg)
         if author:
@@ -1256,6 +1261,9 @@ async def handle_tg_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     reason = "timeout exceeded after retries" if isinstance(e, (TimeoutError, asyncio.TimeoutError)) else "download error"
                     # Never relay a silent empty message: tell the DC side media was lost.
                     timeout_error_text = f"\n\n*[Failed to download media: {html.escape(file_name)} - {reason}]*"
+
+    if dc_viewtype and local_file_path:
+        local_file_path, file_name, dc_viewtype = await _animate_sticker(local_file_path, file_name, dc_viewtype, _bot_sticker_id(tg_file))
 
 
 

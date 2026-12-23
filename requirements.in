@@ -9,4 +9,8 @@ python-telegram-bot==22.7
 qrcode>=7.4.2,<8.0.0
 telethon>=1.45.0,<2.0.0
 Pillow>=10.4.0
+# Animated stickers (2.43.0): rlottie renders .tgs (LGPL-2.1 wrapper, rlottie itself MIT); imageio-ffmpeg is an
+# ffmpeg binary (GPL-3, run as a separate process) that decodes VP9 video stickers with their alpha plane
+rlottie-python==1.3.8
+imageio-ffmpeg==0.8.2
 httpx>=0.27.0,<1.0.0

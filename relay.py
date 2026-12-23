@@ -32,7 +32,7 @@ from caching import (
 )
 from formatting import _format_telegram_entities, _format_poll_text, _truncate
 from rpc_proxy import _get_download_semaphore
-from media import _userbot_sticker_info, _album_caption_text, _with_rich_post_inputs
+from media import _userbot_sticker_info, _album_caption_text, _with_rich_post_inputs, _animate_sticker, _userbot_sticker_id
 
 import logging
 logger = logging.getLogger("tg_dc_bridge")
@@ -635,6 +635,9 @@ async def _relay_userbot_message(dc_chat_id, msg, is_edit=False, display_author=
                         pass
                 file_path = None
                 formatted_msg += f"\n\n[Failed to download media after retries: {file_name}]"
+
+    if dc_viewtype and file_path:
+        file_path, file_name, dc_viewtype = await _animate_sticker(file_path, file_name, dc_viewtype, _userbot_sticker_id(msg))
 
     try:
         msg_data = FileMsgData(text=formatted_msg)
