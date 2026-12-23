@@ -54,6 +54,7 @@ from security import (
 )
 from live_locations import get_live_location, set_live_location, clear_live_location
 import group_watch
+import sticker_anim
 import tg_albums
 from caching import (
     HISTORY_RELAY_COOLDOWN,
@@ -71,6 +72,8 @@ from caching import (
 from formatting import parse_tg_target, _format_telegram_entities, _truncate, _format_poll_text, _group_sender_name
 from media import (
     _sticker_file_info,
+    _animate_sticker,
+    _bot_sticker_id,
     _extract_public_tg_post,
     _download_image_url,
     _download_via_userbot,
@@ -413,11 +416,19 @@ def _per_chat_serial(func):
             if len(locks) > 2000:
                 for k in [k for k, e in locks.items() if e[1] == 0]:
                     del locks[k]
-            entry = locks[chat_id] = [asyncio.Lock(), 0]
+            entry = locks[chat_id] = [asyncio.Lock(), 0, asyncio.Event()]
         entry[1] += 1
+        if entry[1] > 1:
+            entry[2].set()      # somebody waits: whoever holds the chat does not wait for a sticker conversion
         try:
             async with entry[0]:
-                return await func(update, context)
+                if entry[1] <= 1:
+                    entry[2].clear()
+                token = sticker_anim.waiting_room.set((chat_id, entry[2]))
+                try:
+                    return await func(update, context)
+                finally:
+                    sticker_anim.waiting_room.reset(token)
         finally:
             entry[1] -= 1
     return wrapper
@@ -688,6 +699,9 @@ async def handle_tg_channel_post(update: Update, context: ContextTypes.DEFAULT_T
                     pass
             local_file_path = None
             formatted_msg += f"\n\n[Failed to download media: {file_name}]"
+
+    if dc_viewtype and local_file_path:
+        local_file_path, file_name, dc_viewtype = await _animate_sticker(local_file_path, file_name, dc_viewtype, _bot_sticker_id(tg_file))
 
     try:
         msg_data = FileMsgData(text=formatted_msg)
@@ -1256,6 +1270,9 @@ async def handle_tg_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     reason = "timeout exceeded after retries" if isinstance(e, (TimeoutError, asyncio.TimeoutError)) else "download error"
                     # Never relay a silent empty message: tell the DC side media was lost.
                     timeout_error_text = f"\n\n*[Failed to download media: {html.escape(file_name)} - {reason}]*"
+
+    if dc_viewtype and local_file_path:
+        local_file_path, file_name, dc_viewtype = await _animate_sticker(local_file_path, file_name, dc_viewtype, _bot_sticker_id(tg_file))
 
 
 

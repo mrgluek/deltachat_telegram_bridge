@@ -25,6 +25,7 @@ import time
 from typing import Optional
 
 import database
+import sticker_anim
 from deltachat2 import MsgData
 
 try:
@@ -62,6 +63,7 @@ _channel_queues: dict[int, asyncio.Queue] = {}
 
 
 _channel_workers: dict[int, asyncio.Task] = {}
+_channel_crowded: dict[int, asyncio.Event] = {}   # set while more events of a chat wait in its queue
 
 
 # Per-channel bookkeeping of events sitting in _channel_queues, keyed by the
@@ -917,6 +919,8 @@ async def _queue_userbot_event(tg_channel_id: int, event_type: str, event_data: 
         if isinstance(msg_id, int) and msg_id > _channel_queued_max.get(key, 0):
             _channel_queued_max[key] = msg_id
     await _channel_queues[tg_channel_id].put((event_type, event_data))
+    if tg_channel_id in _channel_crowded:
+        _channel_crowded[tg_channel_id].set()
     return True
 
 
@@ -929,6 +933,10 @@ async def _channel_queue_worker(tg_channel_id: int):
     try:
         while True:
             event_type, event_data = await queue.get()
+            crowded = _channel_crowded[tg_channel_id] = asyncio.Event()
+            if queue.qsize():
+                crowded.set()
+            sticker_anim.waiting_room.set((tg_channel_id, crowded))   # copied into the task wait_for makes below
             current_task = asyncio.current_task()
             if current_task:
                 _userbot_tasks.add(current_task)

@@ -354,7 +354,7 @@ class TestAppStructure(TapBase):
         self.assertEqual(sp._read_cache(self.root, "cats").build, self.res.build)
 
     def test_an_app_of_the_old_format_is_rebuilt(self):
-        self.assertEqual(sp.APP_FORMAT, 4)
+        self.assertEqual(sp.APP_FORMAT, 5)
 
 
 HARNESS = r"""

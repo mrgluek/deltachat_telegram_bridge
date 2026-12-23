@@ -25,6 +25,7 @@ import database
 import dc_events
 import sticker_packs as sp
 from PIL import Image
+from deltachat2.types import Message
 
 
 def _webp(color=(200, 30, 30, 255), size=(64, 64)) -> bytes:
@@ -98,6 +99,9 @@ class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = os.path.join(self.tmp.name, "cache", "stickers")
+        anim_cache = patch.object(sp.sticker_anim, "cache_root", lambda: os.path.join(self.tmp.name, "cache", "sticker-anim"))
+        anim_cache.start()      # never the real data directory: a failure marker would outlive the test
+        self.addCleanup(anim_cache.stop)
         sp._inflight.clear()
         sp._verified.clear()
         sp._user_requests.clear()
@@ -252,7 +256,7 @@ class TestBuild(Base):
         self.assertLessEqual(os.path.getsize(res.path), limit)
         kinds = [k for k, _ in res.notes]
         self.assertIn("shrunk", kinds)
-        self.assertTrue(any("attachment limit" in line for line in sp.describe_notes(res)))
+        self.assertTrue(any("size limit of a sticker pack" in line for line in sp.describe_notes(res)))
 
     def test_impossible_limit_is_an_error(self):
         with self.assertRaises(sp.StickerPackError):
@@ -431,6 +435,45 @@ class TestHandler(Base):
                 patch.object(dc_events, "STICKER_STATUS_INTERVAL", interval):
             asyncio.run(dc_events._async_handle_sticker_pack(b, 1, 10, "cats", 55, privileged=privileged))
         return b
+
+    def deliver(self, *states, wait=600.0):
+        """The handler with a real message id, whose state the core reports in this order (the last one stays)."""
+        seen = list(states)
+        rpc = MagicMock()
+        rpc.get_message.side_effect = lambda accid, mid: Message({"state": seen.pop(0) if len(seen) > 1 else seen[0]})
+
+        async def send(b, accid, chat_id, md):
+            self.sent.append(md)
+            return 901
+        b = MagicMock(rpc=rpc)
+        real_sleep = asyncio.sleep
+
+        async def no_pause(seconds, *a, **k):
+            await real_sleep(0.001)
+        with patch.object(bot, "userbot_client", FakeClient(n=3)), patch.object(dc_events, "_send_preview_reply", send), \
+                patch.object(dc_events, "_react", lambda *a: self.reacts.append(a[3])), \
+                patch.object(dc_events, "PACK_DELIVERY_WAIT", wait), patch.object(dc_events.asyncio, "sleep", no_pause):
+            asyncio.run(dc_events._async_handle_sticker_pack(b, 1, 10, "cats", 55))
+        return rpc
+
+    def test_the_check_mark_waits_until_the_message_has_left(self):
+        rpc = self.deliver(20, 20, 26)
+        self.assertEqual(self.reacts, ["☑️"])
+        self.assertEqual(rpc.get_message.call_count, 3)
+        self.assertEqual(len(self.sent), 1)
+
+    def test_a_refused_message_is_a_failure_and_says_so(self):
+        with self.assertLogs("tg_dc_bridge", level="WARNING") as logs:
+            self.deliver(20, 24)
+        self.assertEqual(self.reacts, ["❌"])
+        self.assertIn("not sent", self.sent[-1].text)
+        self.assertIsNone(self.sent[-1].file)
+        self.assertTrue(any("could not be sent" in line for line in logs.output))
+
+    def test_a_message_that_stays_queued_gets_no_check_mark(self):
+        self.deliver(20, wait=0.05)
+        self.assertEqual(self.reacts, [])
+        self.assertIn("has not accepted", self.sent[-1].text)
 
     def test_success_sends_the_xdc_with_the_title_and_reacts(self):
         self.run_handler(FakeClient(n=4, title="My Cats"))
@@ -675,10 +718,36 @@ class TestAuditFollowup(Base):
         self.assertTrue(asyncio.run(go()))
 
 
+class TestPackByteBudget(unittest.TestCase):
+    def setUp(self):
+        dc_events._pack_bytes.clear()
+        self.addCleanup(dc_events._pack_bytes.clear)
+
+    def test_packs_have_a_budget_of_their_own(self):
+        with tempfile.NamedTemporaryFile(suffix=".xdc") as f:
+            f.write(b"x" * 1000)
+            f.flush()
+            before = dc_events._preview_bytes_today()
+
+            async def send(counting_as_pack):
+                dc_events._preview_privileged.set(False)
+                dc_events._counting_as_pack.set(counting_as_pack)
+                await dc_events._send_preview_reply(MagicMock(), 1, 10, SimpleNamespace(file=f.name))
+            with patch.object(dc_events, "STICKER_PACK_DAILY_BYTES", 2500), patch.object(bot, "_dc_send_msg_with_stats", lambda *a: 1), \
+                    patch.object(dc_events, "_wait_for_global_dc_rate_limit", AsyncMock()):
+                asyncio.run(send(True))
+                asyncio.run(send(True))
+                with self.assertRaises(dc_events._PreviewBudgetExceeded):
+                    asyncio.run(send(True))                       # the third pack is over the pack budget
+                self.assertEqual(dc_events._preview_bytes_today(), before)      # previews are not used up by packs
+                asyncio.run(send(False))                          # and go on
+            self.assertEqual(dc_events._pack_bytes_today(), 2000)
+
+
 class TestHandlerBudgets(TestHandler):
     def test_a_stranger_is_stopped_before_any_telegram_call_when_the_byte_budget_is_used_up(self):
         client = FakeClient(n=5)
-        with patch.object(dc_events, "_preview_bytes_today", lambda: dc_events.PREVIEW_DAILY_BYTES):
+        with patch.object(dc_events, "_pack_bytes_today", lambda: dc_events.STICKER_PACK_DAILY_BYTES):
             self.run_handler(client, privileged=False)
         self.assertEqual(client.set_calls, [])
         self.assertEqual(self.reacts, ["⛔"])
@@ -692,7 +761,7 @@ class TestHandlerBudgets(TestHandler):
 
     def test_the_owner_is_not_held_to_them(self):
         client = FakeClient(n=3)
-        with patch.object(dc_events, "_preview_bytes_today", lambda: dc_events.PREVIEW_DAILY_BYTES), patch.object(dc_events, "allow_command_reply", lambda: False):
+        with patch.object(dc_events, "_pack_bytes_today", lambda: dc_events.STICKER_PACK_DAILY_BYTES), patch.object(dc_events, "allow_command_reply", lambda: False):
             self.run_handler(client, privileged=True)
         self.assertEqual(self.reacts, ["☑️"])
 

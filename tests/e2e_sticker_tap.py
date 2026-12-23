@@ -14,6 +14,8 @@ What it does, with no fakes between the bridge code and core:
   * the bridge's real handler (dc_events.handle_dc_webxdc_update) runs on the bot side with the real rpc;
   * asserts: bot gets the event, user receives a Sticker message carrying the override sender name, and the ack
     update arrives; the foreign case ("user" sends the bot its own copy of the app and taps it) gets err/foreign.
+  * 2.43.0: a .tgs converted by the real converter, sent as a relayed sticker is, arrives at "user" as a
+    Sticker, byte for byte the animated WebP that was sent (core must not recode it to a still image).
 Prints the real latencies. Run it with the bridge's Python (deltachat2, Pillow, telethon importable).
 """
 import asyncio
@@ -165,6 +167,29 @@ class TestStickerTapReal(unittest.TestCase):
         ack = self.answer_for(user_app_id, "e2e0000000000001")
         self.assertEqual(self._last, {"k": "ack", "id": "e2e0000000000001"})
         print(f"\nE2E latency: tap -> sticker {t_sticker:.2f} s, tap -> ack {ack[0] - t0:.2f} s", file=sys.stderr)
+
+    def test_an_animated_sticker_arrives_unchanged(self):
+        from PIL import Image
+        import media
+        from test_sticker_anim import tgs
+        path = os.path.join(self.tmp, "sticker.tgs")
+        with open(path, "wb") as f:
+            f.write(tgs())
+        with unittest.mock.patch.object(self.sp.sticker_anim, "cache_root", lambda: os.path.join(self.tmp, "anim")):
+            out, name, viewtype = asyncio.run(media._animate_sticker(path, "sticker.tgs", "Sticker", "bot-e2e"))
+        self.assertEqual((name, viewtype), ("sticker.webp", "Sticker"))
+        with open(out, "rb") as f:
+            sent = f.read()
+        t0 = time.monotonic()
+        self.bm._dc_send_msg_with_stats(self.bot, self.bot_acc, self.bot_chat, self.MsgData(file=out, viewtype=viewtype))
+        got = self.wait(lambda e: e[1] == self.user_acc and e[2] == "IncomingMsg" and self.rpc.get_message(self.user_acc, e[3].msg_id).view_type == "Sticker", "animated sticker at user")
+        m = self.rpc.get_message(self.user_acc, got[3].msg_id)
+        with open(m.file, "rb") as f:
+            self.assertEqual(f.read(), sent)
+        with Image.open(m.file) as im:
+            self.assertEqual(im.format, "WEBP")
+            self.assertGreater(im.n_frames, 20)
+        print(f"\nE2E latency: animated sticker {got[0] - t0:.2f} s, {len(sent)} bytes", file=sys.stderr)
 
     def test_a_foreign_copy_is_answered_with_err_foreign(self):
         # the user sends the bot its own copy of the sticker app; the bot's copy was not sent by the bot
