@@ -297,6 +297,7 @@ from dc_events import (
     handle_dc_message_changed,
     handle_dc_msg_deleted,
     handle_dc_reaction,
+    reset_preview_cache_once,
     resume_pending_downloads,
     setup_custom_command_parser,
 )
@@ -848,6 +849,8 @@ async def main():
         loop = asyncio.get_running_loop()
         await loop.run_in_executor(None, start_dc_bot)
         return
+
+    reset_preview_cache_once()   # once per instance, before any message is handled
 
     token = database.get_config("telegram_token") or os.environ.get("TELEGRAM_TOKEN")
 

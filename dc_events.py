@@ -201,6 +201,14 @@ _preview_entities = collections.OrderedDict()   # username.lower() -> (entity or
 _preview_resolve_times = collections.deque()
 
 
+def _has_username(entity, name: str) -> bool:
+    """Whether name is the entity's username, or an active one of its usernames (case-insensitive)."""
+    wanted = name.lower()
+    if (getattr(entity, "username", None) or "").lower() == wanted:
+        return True
+    return any(u.active and u.username.lower() == wanted for u in getattr(entity, "usernames", None) or [])
+
+
 async def _resolve_preview_entity(client, username: str):
     """The userbot's entity for a public username, from cache or a lookup; None if unavailable.
 
@@ -221,6 +229,9 @@ async def _resolve_preview_entity(client, username: str):
     try:
         peer = await asyncio.wait_for(client.get_input_entity(username), timeout=15.0)
         entity = await asyncio.wait_for(client.get_entity(peer), timeout=15.0)
+        if not _has_username(entity, username):
+            logger.info(f"Preview: no public username @{username} found through the userbot")
+            entity = None
     except Exception as e:
         logger.warning(f"Userbot entity lookup failed for @{username}: {e}")
         entity = None
@@ -229,6 +240,46 @@ async def _resolve_preview_entity(client, username: str):
     while len(_preview_entities) > PREVIEW_ENTITY_CACHE_MAX:
         _preview_entities.popitem(last=False)
     return entity
+
+
+# A new value empties the preview cache once on every instance, so that everything is fetched again.
+PREVIEW_CACHE_GENERATION = "2"
+
+
+def _preview_cache_dir() -> str:
+    db_dir = os.path.dirname(os.path.abspath(database.DB_PATH)) if database.DB_PATH != ":memory:" else "/tmp"
+    return os.path.join(db_dir, "cache", "posts")
+
+
+def reset_preview_cache_once() -> None:
+    """Empty the preview cache (database entries and files) once per PREVIEW_CACHE_GENERATION.
+
+    Called when `serve` starts, before any message is handled. The mark is written last, so a run
+    that was interrupted or could not delete a file is repeated at the next start."""
+    if database.get_config("preview_cache_generation") == PREVIEW_CACHE_GENERATION:
+        return
+    database.clear_tg_post_cache()
+    failed = 0
+    try:
+        with os.scandir(_preview_cache_dir()) as entries:
+            for entry in entries:
+                if entry.is_dir(follow_symlinks=False):
+                    continue
+                try:
+                    os.unlink(entry.path)
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    failed += 1
+    except FileNotFoundError:
+        pass   # fresh install: nothing was ever cached
+    except OSError:
+        failed += 1
+    if failed:
+        logger.warning(f"Preview cache: {failed} file(s) could not be removed; trying again at the next start")
+        return
+    database.set_config("preview_cache_generation", PREVIEW_CACHE_GENERATION)
+    logger.info("Preview cache emptied")
 
 
 # The preview cache directory is capped by size; the oldest files go first.
@@ -386,8 +437,7 @@ async def _async_handle_direct_tg_post(bot, accid: int, dc_chat_id: int, usernam
                 logger.warning(f"Public rich post extraction failed for @{clean_username}/{post_id}: {ex_err}")
 
         # Cache storage directory setup
-        db_dir = os.path.dirname(os.path.abspath(database.DB_PATH)) if database.DB_PATH != ":memory:" else "/tmp"
-        cache_dir = os.path.join(db_dir, "cache", "posts")
+        cache_dir = _preview_cache_dir()
         os.makedirs(cache_dir, exist_ok=True)
         await asyncio.to_thread(_evict_preview_cache, cache_dir)
 

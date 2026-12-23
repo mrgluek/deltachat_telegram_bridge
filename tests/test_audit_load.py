@@ -847,6 +847,13 @@ class TestChannelsCommandScale(TempDb):
 # H2: link previews
 # --------------------------------------------------------------------------------------------
 
+def named_channel_lookup():
+    """get_input_entity and get_entity stubs: every name is a channel with that username."""
+    from telethon.tl.types import Channel
+    return (AsyncMock(side_effect=lambda name: name),
+            AsyncMock(side_effect=lambda peer: MagicMock(spec=Channel, username=peer)))
+
+
 class TestPreviewLimits(TempDb):
     def setUp(self):
         super().setUp()
@@ -860,9 +867,7 @@ class TestPreviewLimits(TempDb):
         from telethon.tl.types import Channel
         client = MagicMock()
         client.is_connected.return_value = True
-        channel = MagicMock(spec=Channel)
-        client.get_input_entity = AsyncMock(return_value="peer")
-        client.get_entity = AsyncMock(return_value=channel)
+        client.get_input_entity, client.get_entity = named_channel_lookup()
         client.get_messages = AsyncMock(return_value=None)
 
         async def go():
@@ -915,8 +920,7 @@ class TestPreviewLimits(TempDb):
         post = SimpleNamespace(author_name="A", text_markdown="hi", image_urls=["u", "v"], videos=[], is_rich=True, teaser="t", album_post_ids=[1])
         client = MagicMock()
         client.is_connected.return_value = True
-        client.get_input_entity = AsyncMock(return_value="peer")
-        client.get_entity = AsyncMock(return_value=MagicMock(spec=Channel))
+        client.get_input_entity, client.get_entity = named_channel_lookup()
         client.get_messages = AsyncMock(return_value=None)
 
         async def go(privileged, n):
@@ -945,8 +949,7 @@ class TestPreviewLimits(TempDb):
         client = MagicMock()
         client.is_connected.return_value = True
         from telethon.tl.types import Channel
-        client.get_input_entity = AsyncMock(return_value="peer")
-        client.get_entity = AsyncMock(return_value=MagicMock(spec=Channel))
+        client.get_input_entity, client.get_entity = named_channel_lookup()
         client.get_messages = AsyncMock(return_value=None)
 
         async def go():

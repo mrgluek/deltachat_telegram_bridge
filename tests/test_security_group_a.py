@@ -162,14 +162,16 @@ class TestAdminContactSelection(TempDatabaseTest):
 
 
 class Channel:
-    def __init__(self, broadcast=False, megagroup=False):
+    def __init__(self, broadcast=False, megagroup=False, username=None):
+        self.username = username
         self.id = 42
         self.broadcast = broadcast
         self.megagroup = megagroup
 
 
 class User:
-    def __init__(self, bot=False):
+    def __init__(self, bot=False, username=None):
+        self.username = username
         self.id = 43
         self.bot = bot
 
@@ -178,11 +180,11 @@ class TestDirectPostEntities(TempDatabaseTest):
     def test_only_channels_and_bridged_bots_are_read(self):
         import telethon.tl.types as types
         # (entity, bridged, requested by the owner, allowed): bridged bots are read for the owner only
-        cases = [(Channel(broadcast=True), False, False, True),
-                 (Channel(megagroup=True), False, False, True),
-                 (User(), False, True, False), (User(), True, True, False),
-                 (User(bot=True), False, True, False), (User(bot=True), True, False, False),
-                 (User(bot=True), True, True, True)]
+        cases = [(Channel(broadcast=True, username="example"), False, False, True),
+                 (Channel(megagroup=True, username="example"), False, False, True),
+                 (User(username="example"), False, True, False), (User(username="example"), True, True, False),
+                 (User(bot=True, username="example"), False, True, False), (User(bot=True, username="example"), True, False, False),
+                 (User(bot=True, username="example"), True, True, True)]
         for entity, bridged, owner, allowed in cases:
             with self.subTest(entity=type(entity).__name__, bridged=bridged, owner=owner, allowed=allowed):
                 dc_events._preview_entities.clear()

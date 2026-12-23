@@ -440,6 +440,16 @@ def add_cached_tg_post(cache_key: str, post_type: str, text: str, file_path: Opt
         finally:
             conn.close()
 
+def clear_tg_post_cache():
+    """Delete every telegram post cache entry (the caller removes the files)."""
+    with _lock:
+        conn = _connect()
+        try:
+            conn.cursor().execute("DELETE FROM telegram_post_cache")
+            conn.commit()
+        finally:
+            conn.close()
+
 def clear_expired_tg_post_cache(max_age_seconds: int = 86400):
     """Delete expired telegram post cache entries and delete orphan cached files."""
     with _lock:

@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.44.1] - 2026-12-23
+
+### Changed
+- Link previews check what a link resolved to before reading a post through the userbot.
+- The link preview cache is emptied once, at the first start after the update; posts are fetched again when asked for.
+
+### Load
+- The first start: one `DELETE` statement and one pass over the preview cache directory (at most 200 MB of files). Later starts: one config read. With 2,000 cached entries: 106 ms CPU and 3 database calls on the first start, 1 call on later ones (Apple M4 Max; not measured on the production host). Per preview: no new request, query or config read, only a comparison of names already fetched.
+
 ## [2.44.0] - 2026-12-23
 
 ### Added
