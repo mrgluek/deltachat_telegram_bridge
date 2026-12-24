@@ -10,11 +10,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Deletion sync from Delta Chat to Telegram covers messages written in Delta Chat. The bot's copy of a Telegram message that disappears in Delta Chat stays in Telegram. Messages relayed before this update count as written in Telegram. New column `message_map.from_dc`, added at the first start.
 - A channel is matched to its bridge by the numeric ID; the @username is used only for a row that has no ID yet. The stored @username follows the channel (rename, removal). A channel that was deleted and created anew under the same name has to be added again.
-- `/bridge` in Delta Chat by a sub-admin, or by a group creator when the bot has no owner, takes Telegram groups only; the bot asks Telegram what the ID is first. The owner is not limited.
+- `/bridge` in Delta Chat by a sub-admin, or by a group creator when the bot has no owner, takes Telegram groups only, and the bot has to be in the group already; it asks Telegram what the ID is first. The owner is not limited.
 - One sender can use 20 of a chat's 30 relayed messages a minute. A message that is not relayed gets a ⛔ reaction in Delta Chat or a short reply in Telegram (once a minute per sender, at most 3 per chat).
-- Edits and reactions going to Telegram: once per message every 5 s, 20 calls per chat a minute. What comes earlier is sent later, with the latest state.
+- Edits and reactions going to Telegram: once per message every 5 s, 20 calls per chat a minute. What comes earlier is sent later, with the latest state (a restart, or more than 500 messages waiting, loses what is held).
 - Sender names before Delta Chat messages in Telegram are one line of at most 64 characters; a name set on the message itself is shown as `~Name`.
 - Telegram login codes go to a Delta Chat admin only when the admin's key is bound (`/initadmin` or `set_admin.py --fingerprint`).
+- `/botsend <channel number>` addresses the bridged chat by its numeric ID.
 - A live Telegram event with a user ID no longer matches a channel whose ID has the same digits.
 
 ### Load

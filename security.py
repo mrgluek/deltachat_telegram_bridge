@@ -604,6 +604,9 @@ def recent_command_count(sender_key) -> int:
 _rate_limits: dict[int, list[float]] = defaultdict(list)
 
 
+_rate_lock = threading.Lock()   # the counters are used by the Delta Chat thread and the asyncio loop
+
+
 _sender_rate_limits: dict = {}   # (chat id, sender) -> times of this sender's relayed messages
 _SENDER_RATE_KEYS_MAX = 2000
 
@@ -616,32 +619,34 @@ def _rate_limit_exceeded(chat_id: int, sender=None) -> bool:
     """True if this chat (or this sender in it) is over the limit right now. Unlike _is_rate_limited
     it counts nothing."""
     now = time.time()
-    if sender is not None and len(_recent(_sender_rate_limits.get((chat_id, sender), ()), now)) >= SENDER_RATE_MAX:
-        return True
-    return len(_recent(_rate_limits.get(chat_id, ()), now)) >= RATE_LIMIT_MAX
+    with _rate_lock:
+        if sender is not None and len(_recent(_sender_rate_limits.get((chat_id, sender), ()), now)) >= SENDER_RATE_MAX:
+            return True
+        return len(_recent(_rate_limits.get(chat_id, ()), now)) >= RATE_LIMIT_MAX
 
 
 def _is_rate_limited(chat_id: int, sender=None) -> bool:
     """Returns True if this chat, or this sender in it, has exceeded the rate limit; else counts the
     message. A message over the sender's share does not use up the chat's allowance."""
-    now = time.time()
-    own = None
-    if sender is not None:
-        if len(_sender_rate_limits) >= _SENDER_RATE_KEYS_MAX:
-            for key in [k for k, v in _sender_rate_limits.items() if not _recent(v, now)]:
-                del _sender_rate_limits[key]
+    with _rate_lock:
+        now = time.time()
+        own = None
+        if sender is not None:
             if len(_sender_rate_limits) >= _SENDER_RATE_KEYS_MAX:
-                _sender_rate_limits.clear()
-        own = _sender_rate_limits[(chat_id, sender)] = _recent(_sender_rate_limits.get((chat_id, sender), ()), now)
-        if len(own) >= SENDER_RATE_MAX:
+                for key in [k for k, v in _sender_rate_limits.items() if not _recent(v, now)]:
+                    del _sender_rate_limits[key]
+                if len(_sender_rate_limits) >= _SENDER_RATE_KEYS_MAX:
+                    _sender_rate_limits.clear()
+            own = _sender_rate_limits[(chat_id, sender)] = _recent(_sender_rate_limits.get((chat_id, sender), ()), now)
+            if len(own) >= SENDER_RATE_MAX:
+                return True
+        _rate_limits[chat_id] = _recent(_rate_limits[chat_id], now)
+        if len(_rate_limits[chat_id]) >= RATE_LIMIT_MAX:
             return True
-    _rate_limits[chat_id] = _recent(_rate_limits[chat_id], now)
-    if len(_rate_limits[chat_id]) >= RATE_LIMIT_MAX:
-        return True
-    _rate_limits[chat_id].append(now)
-    if own is not None:
-        own.append(now)
-    return False
+        _rate_limits[chat_id].append(now)
+        if own is not None:
+            own.append(now)
+        return False
 
 
 # Senders are told when a message of theirs is not relayed, but not about every one of a flood:
@@ -653,28 +658,40 @@ _rate_notices: dict[int, dict] = {}
 def rate_notice_due(chat_id: int, sender) -> bool:
     """True if a "not relayed" notice may be sent now; records it."""
     now = time.time()
-    if len(_rate_notices) >= _SENDER_RATE_KEYS_MAX:
-        _rate_notices.clear()
-    sent = _rate_notices[chat_id] = {k: t for k, t in _rate_notices.get(chat_id, {}).items() if now - t < RATE_LIMIT_WINDOW}
-    if sender in sent or len(sent) >= RATE_NOTICES_PER_CHAT:
-        return False
-    sent[sender] = now
-    return True
+    with _rate_lock:
+        if len(_rate_notices) >= _SENDER_RATE_KEYS_MAX:
+            _rate_notices.clear()
+        sent = _rate_notices[chat_id] = {k: t for k, t in _rate_notices.get(chat_id, {}).items() if now - t < RATE_LIMIT_WINDOW}
+        if sender in sent or len(sent) >= RATE_NOTICES_PER_CHAT:
+            return False
+        sent[sender] = now
+        return True
 
 
-async def send_rate_notice(message, chat_id: int, sender) -> None:
-    """Answer a Telegram message that is over the rate limit (not every message of a flood)."""
+_notice_tasks: set = set()
+
+
+def notify_rate_limited(message, chat_id: int, sender) -> None:
+    """Answer a Telegram message that is over the rate limit (not every message of a flood). The
+    reply is sent in its own task: the update handler does not wait for Telegram."""
     if not rate_notice_due(chat_id, sender):
         return
     logger.warning(f"TG→DC: rate limit reached in TG chat {chat_id}; some messages are not relayed")
-    try:
-        await message.reply_text("⚠️ Too many messages at once: some are not relayed to Delta Chat.")
-    except Exception as e:
-        logger.debug(f"Could not send the rate limit notice to TG chat {chat_id}: {e}")
+
+    async def send():
+        try:
+            await message.reply_text("⚠️ Too many messages at once: some are not relayed to Delta Chat.")
+        except Exception as e:
+            logger.debug(f"Could not send the rate limit notice to TG chat {chat_id}: {e}")
+
+    task = asyncio.get_running_loop().create_task(send())
+    _notice_tasks.add(task)
+    task.add_done_callback(_notice_tasks.discard)
 
 
-# Edits and reactions going to Telegram. Nothing is dropped: what is too early is held back and sent
-# once, with the latest state, when its turn comes (see dc_events).
+# Edits and reactions going to Telegram. What is too early is held back and sent once, with the latest
+# state, when its turn comes (see dc_events). Held messages are in memory only: a restart, or more
+# than SYNC_HELD_MAX of them, loses them.
 SYNC_MIN_INTERVAL = 5.0   # seconds between two syncs of the same kind for one message
 SYNC_CHAT_MAX = 20        # Telegram calls for edits and reactions per chat per window
 SYNC_HELD_MAX = 500       # messages waiting for their turn
@@ -682,6 +699,14 @@ _sync_lock = threading.Lock()
 _sync_last: dict = {}     # (kind, message id) -> time of the last sync
 _sync_times: dict[int, list[float]] = {}
 _sync_held: set = set()
+
+
+def _room_wait(chat_id: int, cost: int, now: float) -> float:
+    """Seconds until the chat's allowance has room for this many calls (call under _sync_lock)."""
+    times = _sync_times[chat_id] = [t for t in _sync_times.get(chat_id, ()) if now - t < RATE_LIMIT_WINDOW]
+    if len(times) + cost <= SYNC_CHAT_MAX:
+        return 0.0
+    return max(times[len(times) + cost - SYNC_CHAT_MAX - 1] + RATE_LIMIT_WINDOW - now, 0.1)
 
 
 def sync_delay(kind: str, chat_id: int, msg_id: int, cost: int = 1) -> float:
@@ -692,11 +717,10 @@ def sync_delay(kind: str, chat_id: int, msg_id: int, cost: int = 1) -> float:
         last = _sync_last.get((kind, msg_id))
         if last is not None and now - last < SYNC_MIN_INTERVAL:
             return last + SYNC_MIN_INTERVAL - now
-        times = [t for t in _sync_times.get(chat_id, ()) if now - t < RATE_LIMIT_WINDOW]
-        _sync_times[chat_id] = times
-        if len(times) + cost > SYNC_CHAT_MAX:
-            return max(times[len(times) + cost - SYNC_CHAT_MAX - 1] + RATE_LIMIT_WINDOW - now, 0.1)
-        times.extend([now] * cost)
+        wait = _room_wait(chat_id, cost, now)
+        if wait:
+            return wait
+        _sync_times[chat_id].extend([now] * cost)
         if len(_sync_last) >= _SENDER_RATE_KEYS_MAX:
             for key in [k for k, t in _sync_last.items() if now - t >= SYNC_MIN_INTERVAL]:
                 del _sync_last[key]
@@ -704,12 +728,10 @@ def sync_delay(kind: str, chat_id: int, msg_id: int, cost: int = 1) -> float:
         return 0.0
 
 
-def sync_room_in(chat_id: int) -> float:
+def sync_room_in(chat_id: int, cost: int = 1) -> float:
     """Seconds until the chat's allowance has room again (0: it has now). Counts nothing."""
-    now = time.monotonic()
     with _sync_lock:
-        times = [t for t in _sync_times.get(chat_id, ()) if now - t < RATE_LIMIT_WINDOW]
-        return 0.0 if len(times) < SYNC_CHAT_MAX else max(times[0] + RATE_LIMIT_WINDOW - now, 0.1)
+        return _room_wait(chat_id, min(cost, SYNC_CHAT_MAX), time.monotonic())
 
 
 def sync_held(kind: str, msg_id: int) -> bool:

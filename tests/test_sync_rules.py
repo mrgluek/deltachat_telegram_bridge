@@ -15,7 +15,7 @@ for dependency in ("deltachat2", "deltabot_cli"):
     except ImportError:
         sys.modules[dependency] = MagicMock()
 
-from telegram.error import BadRequest, TimedOut
+from telegram.error import BadRequest, Forbidden, TimedOut
 from telethon.tl import types as tl
 
 import bot
@@ -298,8 +298,14 @@ class TestBridgeFromDeltaChat(DbTest):
     def test_a_group_is_bridged(self):
         self.assertEqual(self.bridge(-1004444, "supergroup"), [-1004444])
 
-    def test_a_group_the_bot_is_not_in_yet_is_bridged(self):
-        self.assertEqual(self.bridge(-1005555, error=BadRequest("Chat not found")), [-1005555])
+    def test_a_chat_the_bot_does_not_see_is_not_bridged(self):
+        self.assertEqual(self.bridge(-1005555, error=BadRequest("Chat not found")), [])
+        self.assertEqual(self.bridge(-1005555, error=Forbidden("bot was kicked")), [])
+        self.assertIn("Add the bot", self.replies[-1])
+
+    def test_a_positive_id_is_refused_without_asking_telegram(self):
+        self.assertEqual(self.bridge(4444, "supergroup"), [])
+        self.tg.bot.get_chat.assert_not_called()
 
     def test_the_owner_is_not_checked(self):
         database.add_channel_by_id(-1001111, 50)
@@ -360,6 +366,55 @@ class TestRateShare(DbTest):
 
         self.assertEqual(asyncio.run(scenario()), security.SENDER_RATE_MAX)
         self.assertEqual(reply.await_count, 1)
+
+    def test_the_handler_does_not_wait_for_the_notice(self):
+        async def scenario():
+            slow = asyncio.Event()
+            message = NS(reply_text=lambda text: slow.wait())
+            security.notify_rate_limited(message, 1, 2)
+            self.assertEqual(len(security._notice_tasks), 1)
+            slow.set()
+            await asyncio.gather(*security._notice_tasks)
+
+        asyncio.run(scenario())
+
+    def test_counting_from_two_threads(self):
+        errors = []
+
+        def count(chat_id):
+            try:
+                for sender in range(6000):
+                    security._is_rate_limited(chat_id + sender % 3000, sender)
+            except Exception as e:
+                errors.append(e)
+
+        threads = [threading.Thread(target=count, args=(base,)) for base in (0, 10000)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errors, [])
+
+    def test_room_for_several_calls(self):
+        for msg_id in range(security.SYNC_CHAT_MAX - 1):
+            self.assertEqual(security.sync_delay("edit", 1, msg_id), 0)
+        self.assertEqual(security.sync_room_in(1), 0)
+        self.assertGreater(security.sync_room_in(1, 3), 0)
+
+
+class TestBotsend(DbTest):
+    def test_a_channel_number_is_addressed_by_its_id(self):
+        row_id = database.add_channel_by_id(555001, 60, username="somebot")
+        client = MagicMock()
+        client.get_entity = AsyncMock()
+        client.send_message = AsyncMock()
+        entity = NS(first_name="Some", last_name=None)
+        with patch.object(bot, "userbot_client", client), \
+                patch.object(bot, "_resolve_userbot_entity", AsyncMock(return_value=entity)) as resolve:
+            asyncio.run(tg_events._send_bot_message(str(row_id), "/start"))
+        resolve.assert_awaited_once_with(555001, "somebot", None)
+        client.get_entity.assert_not_called()
+        client.send_message.assert_awaited_once_with(entity, "/start")
 
 
 class TestEditAndReactionPace(DbTest):

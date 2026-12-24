@@ -281,7 +281,7 @@ The bot needs to be added to the Telegram group. When you bridge from Telegram, 
 
 1. Get the Telegram Group ID by sending `/id` in the TG group.
 2. Add your Delta Chat bot to the target Delta Chat group.
-3. Send `/bridge -100123456789` in the DC group (owner only in private mode).
+3. Send `/bridge -100123456789` in the DC group (owner only in private mode). Anyone but the owner has to add the Telegram bot to the Telegram group first.
 4. To remove the bridge, send `/unbridge` in the DC group.
 
 *Note: Group mappings are saved locally in the `bridge.db` SQLite file (or `data/bridge.db` when using Docker).*

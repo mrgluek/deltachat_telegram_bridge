@@ -886,9 +886,10 @@ def bridge_command(bot, accid, event):
         add()
         return
 
-    # Anyone but the owner bridges groups only: channels are read-only feeds, managed with /channeladd
+    # Anyone but the owner bridges groups only: channels are read-only feeds, managed with /channeladd.
+    # Group IDs are negative.
     not_a_group = "❌ /bridge works with Telegram groups only. Use /channeladd for a channel."
-    if database.get_channel_by_tg_id(tg_chat_id):
+    if tg_chat_id > 0 or database.get_channel_by_tg_id(tg_chat_id):
         reply(not_a_group)
         return
     loop = _bot_module.main_loop
@@ -901,16 +902,18 @@ def bridge_command(bot, accid, event):
         with reply_context(bot, accid, msg.from_id):
             if chat_type is None:
                 reply("❌ Could not check that chat in Telegram. Try again later.")
-            elif chat_type in ("channel", "private"):
-                reply(not_a_group)
-            else:
+            elif chat_type == "absent":
+                reply("❌ The bot does not see that Telegram group. Add the bot to it, then send /bridge again.")
+            elif chat_type in ("group", "supergroup"):
                 add()
+            else:
+                reply(not_a_group)
 
     async def check_and_add():
         try:
             chat_type = (await asyncio.wait_for(_bot_module.tg_app.bot.get_chat(tg_chat_id), timeout=15.0)).type
         except (BadRequest, Forbidden):
-            chat_type = "unknown"   # the bot is not in that chat, so nothing can be posted there yet
+            chat_type = "absent"
         except Exception as e:
             logger.warning(f"/bridge: could not check TG chat {tg_chat_id}: {e}")
             chat_type = None

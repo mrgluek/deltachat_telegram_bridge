@@ -1122,19 +1122,19 @@ def _notify_not_relayed(bot, accid, dc_chat_id: int, from_id: int, msg_id: int):
         _react(bot, accid, msg_id, "⛔")
 
 
-def _run_held_sync(kind: str, chat_id: int, msg_id: int, handler, bot, accid, event):
-    wait = sync_room_in(chat_id)
+def _run_held_sync(kind: str, chat_id: int, cost: int, msg_id: int, handler, bot, accid, event):
+    wait = sync_room_in(chat_id, cost)
     if wait:   # others took the chat's allowance first: wait on, without asking the core anything
-        _timeouts.schedule(wait, _run_held_sync, kind, chat_id, msg_id, handler, bot, accid, event)
+        _timeouts.schedule(wait, _run_held_sync, kind, chat_id, cost, msg_id, handler, bot, accid, event)
         return
     release_sync(kind, msg_id)
     handler(bot, accid, event)
 
 
-def _sync_later(delay: float, kind: str, chat_id: int, msg_id: int, handler, bot, accid, event):
+def _sync_later(delay: float, kind: str, chat_id: int, cost: int, msg_id: int, handler, bot, accid, event):
     """Run an edit or reaction handler again when its turn comes; it then reads the latest state."""
     if hold_sync(kind, msg_id):
-        _timeouts.schedule(delay, _run_held_sync, kind, chat_id, msg_id, handler, bot, accid, event)
+        _timeouts.schedule(delay, _run_held_sync, kind, chat_id, cost, msg_id, handler, bot, accid, event)
     else:
         logger.warning(f"DC→TG: too many messages wait to be synced; {kind} of msg {msg_id} in DC chat {chat_id} is not sent")
 
@@ -1472,7 +1472,7 @@ def handle_dc_message_changed(bot, accid, event):
     # Too early: hold it back (before the new hash is saved, so that it is still sent)
     delay = sync_delay("edit", targets[0][2], msg_id, cost=len(targets))
     if delay:
-        _sync_later(delay, "edit", targets[0][2], msg_id, handle_dc_message_changed, bot, accid, event)
+        _sync_later(delay, "edit", targets[0][2], len(targets), msg_id, handle_dc_message_changed, bot, accid, event)
         return
 
     # We will build and dispatch edits for each mapped Telegram chat
@@ -1722,7 +1722,7 @@ def handle_dc_reaction(bot, accid, event):
         if group_targets:
             delay = sync_delay("reaction", dc_chat_id, msg_id, cost=group_targets)
             if delay:
-                _sync_later(delay, "reaction", dc_chat_id, msg_id, handle_dc_reaction, bot, accid, event)
+                _sync_later(delay, "reaction", dc_chat_id, group_targets, msg_id, handle_dc_reaction, bot, accid, event)
                 return
 
         for tg_msg_id, tg_chat_id, dc_chat_id, is_channel in targets:

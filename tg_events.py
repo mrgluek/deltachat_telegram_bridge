@@ -43,7 +43,7 @@ from security import (
     is_text_filtered,
     _mark_processed,
     _is_rate_limited,
-    send_rate_notice,
+    notify_rate_limited,
     _is_edit_debounced,
     _register_bot_initiated_delete,
     _consume_bot_initiated_delete,
@@ -377,15 +377,19 @@ async def _send_bot_message(target: str, message_text: str) -> str:
     parsed = parse_tg_target(target_clean)
     if parsed is None or parsed.kind == "invite":
         return "Usage: <code>/botsend @bot_name &lt;message&gt;</code> or <code>/botsend &lt;channel_id&gt; &lt;message&gt;</code>"
-    if parsed.kind == "id":
-        ch = database.get_channel_by_id(parsed.value)
-        if ch:
-            target_clean = ch.get('tg_channel_username') or str(ch.get('tg_channel_id'))
-    else:
+    ch = database.get_channel_by_id(parsed.value) if parsed.kind == "id" else None
+    if parsed.kind != "id":
         target_clean = f"@{parsed.value}"
+    elif ch:
+        target_clean = ch.get('tg_channel_username') or str(ch.get('tg_channel_id'))
 
     try:
-        entity = await asyncio.wait_for(_bot_module.userbot_client.get_entity(target_clean), timeout=15.0)
+        if ch and ch.get('tg_channel_id'):
+            entity = await _bot_module._resolve_userbot_entity(ch['tg_channel_id'], ch.get('tg_channel_username'), None)
+            if not entity:
+                raise ValueError("the bridged chat could not be resolved")
+        else:
+            entity = await asyncio.wait_for(_bot_module.userbot_client.get_entity(target_clean), timeout=15.0)
         await asyncio.wait_for(_bot_module.userbot_client.send_message(entity, message_text), timeout=15.0)
         first_name = getattr(entity, 'first_name', '') or ''
         last_name = getattr(entity, 'last_name', '') or ''
@@ -1084,7 +1088,7 @@ async def handle_tg_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     sender_id = update.message.from_user.id if update.message.from_user else None
     if _is_rate_limited(tg_chat_id, sender_id):
         group_watch.note_outcome(update, "skipped", "rate limit")
-        await send_rate_notice(update.message, tg_chat_id, sender_id)
+        notify_rate_limited(update.message, tg_chat_id, sender_id)
         return
 
     sender = update.message.from_user
