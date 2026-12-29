@@ -1,8 +1,10 @@
-"""Animated (.tgs) and video (.webm) Telegram stickers as animated WebP, at most MAX_BYTES each (2.43.0).
+"""Animated (.tgs) and video (.webm) Telegram stickers as animated WebP, at most MAX_BYTES each (2.43.0), and
+an animated WebP from Delta Chat as a Telegram video sticker (.webm), at most MAX_BYTES too (2.45.0).
 
 Delta Chat shows an animated WebP sent with viewtype Sticker as a moving sticker on every client (core does
 not recode a Sticker message), which it does not for .tgs and .webm. Both the relayed stickers and the
-sticker packs go through here; the conversion itself is sticker_worker.py in its own, confined process.
+sticker packs go through here, and so does the way back (video_sticker); the conversion itself is
+sticker_worker.py in its own, confined process.
 
 What runs how often (the load gate):
   - one converter process per sticker NOT in the cache, at most CONVERT_PARALLEL at once for the whole bot,
@@ -18,6 +20,9 @@ What runs how often (the load gate):
   - the cache is swept at most once per SWEEP_INTERVAL: entries unused for CACHE_TTL, then the least
     recently used ones above CACHE_MAX_BYTES. No database or config read anywhere here.
   - a sticker sent from Delta Chat back to Telegram: one SHA-256 of the .webp and one file lookup.
+  - an animated WebP from Delta Chat that did not come from Telegram: its chunk headers are read and bounded
+    (bytes, size, frames, length) before anything is decoded or the converter starts, then it is one more
+    relayed conversion in the same queue, cached by the SHA-256 of the file. A still WebP costs one header read.
 """
 import asyncio
 import contextvars
@@ -58,6 +63,8 @@ FAIL_TTL_TRANSIENT = 600
 SWEEP_INTERVAL = 600
 PRIORITY_RELAY, PRIORITY_PACK = 0, 1
 KINDS = {".tgs": "tgs", ".webm": "webm"}
+VIDEO_KIND = "vsticker"                    # animated WebP -> .webm; its cache keys start with VIDEO_PREFIX
+VIDEO_PREFIX = "dcv-"
 _KEY_RE = re.compile(r"[A-Za-z0-9_-]{1,96}")
 _WORKER = sticker_worker.__file__
 
@@ -166,7 +173,7 @@ def _state() -> _State:
 # ---- the cache ------------------------------------------------------------------------------------------
 def _paths(key: str) -> tuple:
     base = os.path.join(cache_root(), f"{CACHE_VERSION}-{key}")
-    return base + ".webp", base + ".fail"
+    return base + (".webm" if key.startswith(VIDEO_PREFIX) else ".webp"), base + ".fail"
 
 
 def _lookup(key: str) -> tuple:
@@ -305,8 +312,8 @@ async def run_worker(kind: str, src: str, dst: str, max_bytes: int = MAX_BYTES) 
     return proc.returncode
 
 
-def _output(path: str) -> Optional[bytes]:
-    """What the converter wrote, if it is a plain WebP file of a sane size. The converter handles untrusted
+def _output(path: str, video: bool = False) -> Optional[bytes]:
+    """What the converter wrote, if it is a plain WebP (or, for a video sticker, WebM) file of a sane size. The converter handles untrusted
     input, so its output directory is not trusted: a link to the database must not be read and sent."""
     try:
         fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
@@ -317,6 +324,8 @@ def _output(path: str) -> Optional[bytes]:
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not 0 < info.st_size <= MAX_OUTPUT_BYTES:
             return None
         data = f.read(MAX_OUTPUT_BYTES)
+    if video:
+        return data if data[:4] == b"\x1aE\xdf\xa3" else None
     return data if data[:4] == b"RIFF" and data[8:12] == b"WEBP" else None
 
 
@@ -346,7 +355,8 @@ def _store_result(data: bytes, key: str, original: str, ext: str) -> str:
     with open(partial, "wb") as f:
         f.write(data)
     os.replace(partial, good)
-    _keep_original(good, original, ext)
+    if ext in KINDS:
+        _keep_original(good, original, ext)
     return good
 
 
@@ -378,12 +388,13 @@ async def _convert(kind: str, src: str, key: str, priority: int, ready: asyncio.
     try:
         await st.slots.acquire(getattr(task, "priority", priority), lambda fut: setattr(task, "slot", fut))
         try:
-            out = os.path.join(work, "box", "out.webp")
+            video = kind == VIDEO_KIND
+            out = os.path.join(work, "box", "out.webm" if video else "out.webp")
             started = time.monotonic()
             code = await run_worker(kind, os.path.join(work, "box", "in"), out)
         finally:
             st.slots.release()
-        data = await asyncio.to_thread(_output, out) if code == 0 else None
+        data = await asyncio.to_thread(_output, out, video) if code == 0 else None
         if data is not None:
             good = await asyncio.to_thread(_store_result, data, key, os.path.join(work, "in"), "." + kind)
             logger.debug(f"Sticker {key}: converted in {time.monotonic() - started:.1f} s")
@@ -487,6 +498,65 @@ async def _wait_for_relay(task: asyncio.Task) -> bool:
     return False
 
 
+async def _relayed(kind: str, src: str, key: str) -> Optional[str]:
+    """The cached result for a relayed message, converting if need be; None if it failed before, the queue is
+    full, or it is not ready within the time a message may wait (the conversion then goes on for the next time)."""
+    good, failed = await cached(key)
+    if good or failed:
+        return good
+    st = _state()
+    running = st.inflight.get(key)
+    if (running is None or not running.for_relay) and st.relay_jobs >= MAX_RELAY_WAITING:
+        logger.info(f"Sticker {key}: converter queue is full; sending the original")
+        return None
+    task = _start(kind, src, key, PRIORITY_RELAY)
+    if not task.for_relay:
+        task.for_relay = True      # finishes even if nobody waits any more: it fills the cache
+        st.relay_jobs += 1
+    if not await _wait_for_relay(task):
+        logger.info(f"Sticker {key}: not ready, not holding the chat up; sending the original")
+        return None
+    return task.result()
+
+
+# ---- an animated WebP from Delta Chat -------------------------------------------------------------------
+def _read_webp(path: str) -> tuple:
+    """(bytes, at most one more than the converter takes, webp_info of them). Blocking; run in a thread."""
+    try:
+        with open(path, "rb") as f:
+            data = f.read(sticker_worker.WEBP_MAX_INPUT_BYTES + 1)
+    except OSError:
+        return b"", None
+    return data, sticker_worker.webp_info(data)
+
+
+async def webp_info(path: str) -> Optional[tuple]:
+    """(width, height, animated, frames, milliseconds) from the headers of a WebP file, or None."""
+    return (await asyncio.to_thread(_read_webp, path))[1]
+
+
+async def video_sticker(src: str) -> Optional[str]:
+    """For an animated WebP sent from Delta Chat: a Telegram video sticker (a .webm in the cache: read it, do
+    not delete it), or None to send `src` as before. One over the bounds is refused from its headers, without
+    decoding. Never raises and never waits longer than RELAY_WAIT."""
+    if not enabled():
+        return None
+    key = None
+    try:
+        data, info = await asyncio.to_thread(_read_webp, src)
+        refusal = sticker_worker.webp_refusal(len(data), info)
+        if refusal:
+            logger.info(f"Sticker {os.path.basename(src)}: not converted ({refusal})")
+            return None
+        key = VIDEO_PREFIX + await asyncio.to_thread(lambda: hashlib.sha256(data).hexdigest())
+        return await _relayed(VIDEO_KIND, src, key)
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        logger.warning(f"Sticker {key or os.path.basename(src)}: conversion failed: {type(e).__name__}: {e}")
+        return None
+
+
 async def relay_file(src: str, key: str) -> Optional[str]:
     """For a relayed sticker: a new temporary .webp file (the caller deletes it), or None to send `src` as it is.
     Never raises and never waits longer than RELAY_WAIT."""
@@ -494,25 +564,9 @@ async def relay_file(src: str, key: str) -> Optional[str]:
     if not kind or not enabled():
         return None
     try:
-        good, failed = await cached(key)
-        if failed:
-            return None
+        good = await _relayed(kind, src, key)
         if good:
             await asyncio.to_thread(original_of, good)          # keep the original as long as the sticker is used
-        else:
-            st = _state()
-            running = st.inflight.get(key)
-            if (running is None or not running.for_relay) and st.relay_jobs >= MAX_RELAY_WAITING:
-                logger.info(f"Sticker {key}: converter queue is full; sending the original")
-                return None
-            task = _start(kind, src, key, PRIORITY_RELAY)
-            if not task.for_relay:
-                task.for_relay = True      # finishes even if nobody waits any more: it fills the cache
-                st.relay_jobs += 1
-            if not await _wait_for_relay(task):
-                logger.info(f"Sticker {key}: not ready, not holding the chat up; sending the original")
-                return None
-            good = task.result()
         if not good:
             return None
         fd, out = tempfile.mkstemp(suffix=".webp")

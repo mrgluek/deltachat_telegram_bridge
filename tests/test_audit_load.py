@@ -15,6 +15,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import bot
 import caching
@@ -24,6 +25,8 @@ import dc_events
 import dc_helpers
 import security
 import userbot
+
+from dc_snapshot import snapshot
 
 N_CHANNELS = 250
 N_MESSAGES = 12000
@@ -743,8 +746,7 @@ class TestQueuedReplyKeepsItsFile(TempDb):
         rpc.get_basic_chat_info.return_value = {"chat_type": "Group", "name": "g"}
         b = MagicMock(rpc=rpc)
         b.has_command.return_value = False
-        msg = SimpleNamespace(id=1, chat_id=9, from_id=33, text="/channel1qr", file=None, viewtype="Text", quote=None,
-                              override_sender_name=None, is_info=False, is_bot=False)
+        msg = snapshot(id=1, chat_id=9, from_id=33, text="/channel1qr")
         with patch.object(bot, "main_loop", self.loop), patch.object(bot, "tg_app", None), patch.object(bot, "_dc_send_msg_with_stats", fake_send), \
                 patch.object(bot, "_is_dc_admin", return_value=False), patch.object(bot, "_dc_subadmin_fp", return_value=None):
             dc_events.handle_dc_message(b, 1, SimpleNamespace(msg=msg, command="", payload=""))
@@ -1069,7 +1071,7 @@ class TestMsgsChangedCost(TempDb):
 
     def test_state_changes_of_our_own_messages_cost_one_rpc_in_total(self):
         rpc = MagicMock()
-        rpc.get_message.return_value = SimpleNamespace(id=5, from_id=1, chat_id=9, download_state="Done", text="x", is_edited=False)
+        rpc.get_message.return_value = snapshot(id=5, from_id=1, chat_id=9, text="x")
         b = MagicMock(rpc=rpc)
         queries = []
         orig = database.is_pending_download

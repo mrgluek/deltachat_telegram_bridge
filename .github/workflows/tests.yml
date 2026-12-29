@@ -48,4 +48,4 @@ jobs:
           docker run --rm --cpus 2 --memory 2g --read-only --tmpfs /tmp:mode=1777 --tmpfs /app/data:mode=1777 \
             -e TMPDIR=/tmp -e DB_PATH=/app/data/test.db --user 10001:10001 --cap-drop ALL --security-opt no-new-privileges \
             --network none --entrypoint sh bridge-test -c \
-            'uname -rm && python -c "import sticker_anim as a; assert a.rlottie_commit()" && python -m unittest -v tests.test_sticker_sandbox tests.test_sticker_anim' 
+            'uname -rm && python -c "import sticker_anim as a; assert a.rlottie_commit()" && python -m unittest -v tests.test_sticker_sandbox tests.test_sticker_anim tests.test_video_sticker' 

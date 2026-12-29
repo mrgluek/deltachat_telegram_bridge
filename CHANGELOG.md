@@ -5,6 +5,39 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.45.0] - 2026-12-29
+
+### Added
+- **Animated WebP stickers from Delta Chat move in Telegram**: they become video stickers (`.webm`, VP9 with alpha, no audio, one side 512 px, 30 frames/s, at most 3 s and 250 KB). Longer than 3 s: played up to twice as fast, then cut (so up to 6 s are kept whole). A sticker that came from Telegram still goes back as its original `.tgs`/`.webm`. Taken are files up to 2 MB, 1024 px a side, 300 frames, 10 s and 100 million pixels over all frames, checked from the chunk headers before decoding; anything else, a failed or slow conversion and a refusal by Telegram go as a photo. `STICKER_ANIMATION=0` switches this off too.
+
+### Fixed
+- **The type of a Delta Chat message was never read** (`viewtype` instead of the snapshot's `view_type`), so stickers went to Telegram as photos. The same mistake (`isInfo`, `hasHtml`, `viewType`) in the edit of a Telegram message is fixed.
+
+### Changed
+What follows from reading the type, Delta Chat → Telegram:
+- A sticker is a real Telegram sticker followed by a silent reply with the sender's name: two messages in Telegram, and reactions and deletion apply to both. A static sticker is scaled so that its longer side is 512 px.
+- A voice message is a voice message (was a file). Audio in `.mp3`/`.m4a` is sent as audio (was a file); other audio stays a file.
+- A picture or video is sent as a photo or video whatever its file name ends with (`.bmp`, `.webm` ... were files).
+- What Telegram refuses as photo, video, voice or audio is sent as a file, at once (before, such a message ended up as text only).
+- A media message whose file is not there yet is waited for (60 s at most, as was meant); one whose download has already failed is not.
+
+Telegram → Delta Chat:
+- An edit of a message whose copy in Delta Chat is an info message, has HTML or is a call replaces the copy instead of asking for an edit.
+
+### Load
+- What runs how often: nothing new on a timer, no database or config read. Per sticker sent from Delta Chat: reading the file (≤ 2 MB), its chunk headers and two SHA-256 in worker threads (0.7 ms CPU for a 1.9 MB file). An animated WebP that is not in the cache is one converter process, at most 2 at once for the whole bot (shared with the other sticker conversions), at most 8 relayed ones queued, one per file however often it is sent; a failure is cached too (a day; 10 minutes for a timeout). The message waits 5 s at most, and not while others of its chat wait behind it.
+- Measured in the release image, confined, `--cpus 2 --memory 2g`, no network, on an Apple M4 Max (arm64; **not** measured on the production x86 host). Inputs are generated, the heavy ones noise near the bounds:
+
+  | input | wall | CPU | peak memory (cgroup) | result |
+  |---|---|---|---|---|
+  | 512x512, 30 frames, 2 s, 74 KB | 0.3 s | 0.3 s | 204 MB | 24 KB |
+  | 1024x1024, 95 frames, 9.5 s, 1.6 MB | 4.8 s | 4.9 s | 241 MB | 247 KB |
+  | 512x512, 90 frames, 3 s, 1.9 MB | 4.2 s | 4.3 s | 276 MB | 194 KB |
+  | 576x576, 300 frames, 9.9 s, 1.9 MB | 2.0 s | 2.0 s | 274 MB | 228 KB |
+  | over the bounds | no converter | | | photo, as before |
+
+  The heaviest of these are close to the 5 s a message waits; on a slower machine such a sticker goes as a photo the first time and as a sticker from then on.
+
 ## [2.44.2] - 2026-12-23
 
 ### Changed

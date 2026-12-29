@@ -14,6 +14,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import bot
 import database
@@ -25,6 +26,8 @@ import relay
 import security
 import tg_events
 from PIL import Image
+
+from dc_snapshot import snapshot
 
 
 class TempDb(unittest.TestCase):
@@ -263,7 +266,7 @@ class TestPrivateChatDetectionUsesTheRealShape(TempDb):
         b = dc_bot(chat_info={"chat_type": "Single", "name": "alice"})
         b.has_command.return_value = False
         sent = []
-        msg = SimpleNamespace(id=1, chat_id=3, from_id=9, text="hello", file=None, viewtype="Text", quote=None, override_sender_name=None, is_info=False, is_bot=False)
+        msg = snapshot(id=1, chat_id=3, from_id=9, text="hello")
         with patch.object(bot, "_dc_send_msg_with_stats", side_effect=lambda b_, a, c, d: sent.append(d.text)), \
                 patch.object(dc_events, "get_dc_help_text", return_value="HELP"), patch.object(bot, "tg_app", None):
             for _ in range(3):
@@ -611,7 +614,7 @@ class TestBounds(unittest.TestCase):
     def test_downloads_are_not_requested_for_a_chat_over_its_rate_limit(self):
         security._rate_limits[77] = [__import__("time").time()] * security.RATE_LIMIT_MAX
         rpc = MagicMock()
-        rpc.get_message.return_value = SimpleNamespace(id=5, chat_id=77, from_id=20, download_state="Available", text="big file")
+        rpc.get_message.return_value = snapshot(id=5, chat_id=77, from_id=20, download_state="Available", view_type="File", text="big file")
         b = MagicMock(rpc=rpc)
         dc_events._seen_pre_messages.clear()
         with patch.object(database, "get_tg_chats", return_value=[-1001]), patch.object(dc_events, "request_attachment_download") as req, \

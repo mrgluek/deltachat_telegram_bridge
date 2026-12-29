@@ -49,7 +49,8 @@ def convert_image_sync(source, output_path: str, max_dim: int, fmt: str, quality
 
 
 def sticker_to_webp_sync(file_path: str):
-    """Convert a PNG/JPG sticker to a WEBP that fits 512x512; returns the temp file path.
+    """Convert a sticker picture to a WEBP whose longer side is exactly 512 px (what Telegram asks of a static
+    sticker), the other in proportion; returns the temp file path.
     Raises ImageTooLarge for an oversized image, other errors as Pillow raises them."""
     tmp_fd, out_path = tempfile.mkstemp(suffix=".webp")
     os.close(tmp_fd)
@@ -61,7 +62,9 @@ def sticker_to_webp_sync(file_path: str):
         with img_cm as img:
             check_pixels(img)
             img = img.convert("RGBA")  # keep transparency
-            img.thumbnail((512, 512))
+            scale = 512 / max(img.size)
+            if scale != 1:
+                img = img.resize(tuple(max(1, round(v * scale)) for v in img.size), Image.Resampling.LANCZOS)
             img.save(out_path, format="WEBP")
         return out_path
     except Exception:
