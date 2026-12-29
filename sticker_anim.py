@@ -21,10 +21,16 @@ What runs how often (the load gate):
     recently used ones above CACHE_MAX_BYTES. No database or config read anywhere here.
   - a sticker sent from Delta Chat back to Telegram: one SHA-256 of the .webp and one file lookup.
   - an animated WebP from Delta Chat that did not come from Telegram: its chunk headers are read and bounded
-    (bytes, size, frames, length) before anything is decoded or the converter starts, then it is one more
-    relayed conversion in the same queue, cached by the SHA-256 of the file. A still WebP costs one header read.
+    (bytes, size, frames, length) before anything is decoded or the converter starts; cached by the SHA-256
+    of the file. A still WebP costs one header read. Any member of a bridged group can send any number of
+    different files, so these conversions are held back: one at a time of the CONVERT_PARALLEL (the other
+    slot stays for Telegram stickers and packs; on a one-CPU host it runs beside them), MAX_DC_WAITING running
+    or queued, one for a Delta Chat chat at a time and DC_CHAT_BUDGET new ones in DC_CHAT_BUDGET_WINDOW
+    seconds, and none is started for a chat that is crowded or cooling down.
+  - failure markers are swept like the results: after FAIL_TTL, or above FAIL_MAX_FILES.
 """
 import asyncio
+import collections
 import contextvars
 import hashlib
 import heapq
@@ -61,16 +67,21 @@ CACHE_MAX_BYTES = 200 * 1024 * 1024
 FAIL_TTL = 86400
 FAIL_TTL_TRANSIENT = 600
 SWEEP_INTERVAL = 600
-PRIORITY_RELAY, PRIORITY_PACK = 0, 1
+PRIORITY_RELAY, PRIORITY_DC, PRIORITY_PACK = 0, 1, 2
 KINDS = {".tgs": "tgs", ".webm": "webm"}
 VIDEO_KIND = "vsticker"                    # animated WebP -> .webm; its cache keys start with VIDEO_PREFIX
 VIDEO_PREFIX = "dcv-"
+MAX_DC_WAITING = 4                         # conversions for Delta Chat stickers running or queued, all chats
+DC_CHAT_BUDGET = 6                         # new ones a Delta Chat chat may start ...
+DC_CHAT_BUDGET_WINDOW = 600                # ... in this many seconds
+FAIL_MAX_FILES = 2000
 _KEY_RE = re.compile(r"[A-Za-z0-9_-]{1,96}")
 _WORKER = sticker_worker.__file__
 
 # (chat id, asyncio.Event set when another message of that chat waits), set by the handlers that serialise a chat
 waiting_room = contextvars.ContextVar("sticker_waiting_room", default=None)
 _slow_chats = {}                           # chat id -> monotonic time until which its messages do not wait
+_dc_starts = {}                            # Delta Chat chat id -> when its last video conversions started
 _broken = False                            # the converter cannot confine itself here: switched off for this run
 
 
@@ -157,6 +168,8 @@ class _State:
         self.inflight = {}         # key -> task
         self.waiters = {}          # task -> pack jobs waiting for it
         self.relay_jobs = 0        # unfinished conversions a relayed message asked for
+        self.video_gate = _Slots(1)     # one conversion for a Delta Chat sticker at a time
+        self.video_jobs = {}       # key -> the Delta Chat chat whose sticker is being converted
 
 
 _states = WeakKeyDictionary()      # event loop -> _State
@@ -240,17 +253,25 @@ def sweep(force: bool = False) -> None:
         if not force and _last_sweep is not None and time.monotonic() - _last_sweep < SWEEP_INTERVAL:
             return
         _last_sweep = time.monotonic()
-        files = []
+        files, markers = [], []
         try:
             for e in os.scandir(cache_root()):
                 if e.name.startswith(".work-") and time.time() - e.stat(follow_symlinks=False).st_mtime > 3600:
                     shutil.rmtree(e.path, ignore_errors=True)      # left by a restart in the middle of a conversion
                 elif e.is_file(follow_symlinks=False):
                     st = e.stat(follow_symlinks=False)
-                    files.append((st.st_mtime, st.st_size, e.path))
+                    (markers if e.name.endswith(".fail") else files).append((st.st_mtime, st.st_size, e.path))
         except OSError:
             return
-        now, total = time.time(), sum(f[1] for f in files)
+        # a marker weighs a byte, so they have an age and a number of their own
+        now = time.time()
+        for n, (mtime, _size, path) in enumerate(sorted(markers, reverse=True)):
+            if n >= FAIL_MAX_FILES or now - mtime > FAIL_TTL:
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+        total = sum(f[1] for f in files)
         for mtime, size, path in sorted(files):
             if now - mtime > CACHE_TTL or total > CACHE_MAX_BYTES:
                 try:
@@ -360,13 +381,14 @@ def _store_result(data: bytes, key: str, original: str, ext: str) -> str:
     return good
 
 
-def _prepare(src: str) -> str:
+def _prepare(src: str, keep_copy: bool = True) -> str:
     root = cache_root()
     os.makedirs(root, exist_ok=True)
     work = tempfile.mkdtemp(prefix=".work-", dir=root)     # same file system: os.replace into the cache
     try:
         os.mkdir(os.path.join(work, "box"))                # all the converter may touch
-        shutil.copyfile(src, os.path.join(work, "in"))     # and a copy it cannot, for the way back to Telegram
+        if keep_copy:
+            shutil.copyfile(src, os.path.join(work, "in"))  # and a copy it cannot, for the way back to Telegram
         shutil.copyfile(src, os.path.join(work, "box", "in"))
     except BaseException:
         shutil.rmtree(work, ignore_errors=True)
@@ -382,18 +404,29 @@ async def _convert(kind: str, src: str, key: str, priority: int, ready: asyncio.
     try:
         if kind == "tgs":
             _note_rlottie()
-        work = await asyncio.to_thread(_prepare, src)
+        video = kind == VIDEO_KIND
+        work = await asyncio.to_thread(_prepare, src, not video)
     finally:
         ready.set()
     try:
-        await st.slots.acquire(getattr(task, "priority", priority), lambda fut: setattr(task, "slot", fut))
+        # a Delta Chat sticker passes its own gate first, and leaves the other shared slot to the rest; with a
+        # single shared slot it runs beside it (two converters at most either way)
+        shared = not video or CONVERT_PARALLEL > 1
+        if video:
+            await st.video_gate.acquire(0)
         try:
-            video = kind == VIDEO_KIND
-            out = os.path.join(work, "box", "out.webm" if video else "out.webp")
-            started = time.monotonic()
-            code = await run_worker(kind, os.path.join(work, "box", "in"), out)
+            if shared:
+                await st.slots.acquire(getattr(task, "priority", priority), lambda fut: setattr(task, "slot", fut))
+            try:
+                out = os.path.join(work, "box", "out.webm" if video else "out.webp")
+                started = time.monotonic()
+                code = await run_worker(kind, os.path.join(work, "box", "in"), out)
+            finally:
+                if shared:
+                    st.slots.release()
         finally:
-            st.slots.release()
+            if video:
+                st.video_gate.release()
         data = await asyncio.to_thread(_output, out, video) if code == 0 else None
         if data is not None:
             good = await asyncio.to_thread(_store_result, data, key, os.path.join(work, "in"), "." + kind)
@@ -407,6 +440,7 @@ async def _convert(kind: str, src: str, key: str, priority: int, ready: asyncio.
         why = "timeout" if code == -1 else "does not fit" if code == sticker_worker.EXIT_UNFIT else "no usable output" if code == 0 else f"exit {code}"
         logger.info(f"Sticker {key}: not converted ({why})")
         await asyncio.to_thread(_mark_failed, key, not permanent)
+        await asyncio.to_thread(sweep)             # failures alone must not pile up markers
         return None
     finally:
         await asyncio.shield(asyncio.to_thread(shutil.rmtree, work, True))
@@ -520,25 +554,68 @@ async def _relayed(kind: str, src: str, key: str) -> Optional[str]:
 
 
 # ---- an animated WebP from Delta Chat -------------------------------------------------------------------
-def _read_webp(path: str) -> tuple:
-    """(bytes, at most one more than the converter takes, webp_info of them). Blocking; run in a thread."""
+def _video_held_back(st: _State, chat) -> str:
+    """Why no conversion is started now for a sticker of this Delta Chat chat, "" if one may be."""
+    room = waiting_room.get()
+    relay_chat, crowded = room if room else (None, None)
+    now = time.monotonic()
+    if (crowded is not None and crowded.is_set()) or now < _slow_chats.get(relay_chat, 0):
+        return "the chat is busy"
+    if len(st.video_jobs) >= MAX_DC_WAITING:
+        return "the converter queue is full"
+    if chat in st.video_jobs.values():
+        return "one of this chat is being converted"
+    for other in [c for c, starts in _dc_starts.items() if starts[-1] <= now - DC_CHAT_BUDGET_WINDOW]:
+        del _dc_starts[other]
+    if sum(1 for t in _dc_starts.get(chat, ()) if t > now - DC_CHAT_BUDGET_WINDOW) >= DC_CHAT_BUDGET:
+        return "the chat has used up its conversions"
+    return ""
+
+
+async def _relayed_video(src: str, key: str, chat) -> Optional[str]:
+    """_relayed for a Delta Chat sticker, which is converted only if the message can wait for it and its chat
+    has room: what is refused now is neither queued nor remembered."""
+    good, failed = await cached(key)
+    if good or failed:
+        return good
+    st = _state()
+    task = st.inflight.get(key)
+    if task is None:
+        reason = _video_held_back(st, chat)     # no await from here to the start
+        if reason:
+            logger.info(f"Sticker {key}: not converted now ({reason})")
+            return None
+        _dc_starts.setdefault(chat, collections.deque(maxlen=DC_CHAT_BUDGET)).append(time.monotonic())
+        st.video_jobs[key] = chat
+        task = _start(VIDEO_KIND, src, key, PRIORITY_DC)
+        task.add_done_callback(lambda _: st.video_jobs.pop(key, None))
+    if not await _wait_for_relay(task):
+        logger.info(f"Sticker {key}: not ready, not holding the chat up; sending the original")
+        return None
+    return task.result()
+
+def _read_webp(path: str, limit: int = sticker_worker.WEBP_MAX_INPUT_BYTES + 1) -> tuple:
+    """(the first `limit` bytes, webp_info of them); by default one more than the converter takes. Blocking;
+    run in a thread."""
     try:
         with open(path, "rb") as f:
-            data = f.read(sticker_worker.WEBP_MAX_INPUT_BYTES + 1)
+            data = f.read(limit)
     except OSError:
         return b"", None
     return data, sticker_worker.webp_info(data)
 
 
-async def webp_info(path: str) -> Optional[tuple]:
-    """(width, height, animated, frames, milliseconds) from the headers of a WebP file, or None."""
-    return (await asyncio.to_thread(_read_webp, path))[1]
+async def webp_header(path: str) -> Optional[tuple]:
+    """(width, height, animated) from the first bytes of a WebP file, or None."""
+    info = (await asyncio.to_thread(_read_webp, path, 30))[1]
+    return info[:3] if info else None
 
 
-async def video_sticker(src: str) -> Optional[str]:
-    """For an animated WebP sent from Delta Chat: a Telegram video sticker (a .webm in the cache: read it, do
+async def video_sticker(src: str, chat=None) -> Optional[str]:
+    """For an animated WebP sent in the Delta Chat chat `chat`: a Telegram video sticker (a .webm in the cache: read it, do
     not delete it), or None to send `src` as before. One over the bounds is refused from its headers, without
-    decoding. Never raises and never waits longer than RELAY_WAIT."""
+    decoding, and a conversion is held back as _video_held_back says. Never raises and never waits longer
+    than RELAY_WAIT."""
     if not enabled():
         return None
     key = None
@@ -549,7 +626,7 @@ async def video_sticker(src: str) -> Optional[str]:
             logger.info(f"Sticker {os.path.basename(src)}: not converted ({refusal})")
             return None
         key = VIDEO_PREFIX + await asyncio.to_thread(lambda: hashlib.sha256(data).hexdigest())
-        return await _relayed(VIDEO_KIND, src, key)
+        return await _relayed_video(src, key, chat)
     except asyncio.CancelledError:
         raise
     except Exception as e:

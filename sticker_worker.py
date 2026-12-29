@@ -88,6 +88,7 @@ VIDEO_FPS = 30
 VIDEO_SECONDS = 3.0
 VIDEO_MAX_SPEED = 2.0                # longer than 3 s: sped up by this much at most, what is left over is cut
 VIDEO_ATTEMPTS = 4
+WEBP_MAX_CHUNKS = 2 * WEBP_MAX_FRAMES + 16   # frames and a few others: a file of tiny chunks is not walked through
 
 
 def webp_info(data: bytes):
@@ -110,8 +111,11 @@ def webp_info(data: bytes):
     width, height = number(24, 3) + 1, number(27, 3) + 1
     if not data[20] & 0x02:
         return width, height, False, 0, 0
-    frames, ms, pos, end = 0, 0, 12, min(len(data), 8 + number(4, 4))
+    frames, ms, pos, end, chunks = 0, 0, 12, min(len(data), 8 + number(4, 4)), 0
     while pos + 8 <= end and frames <= WEBP_MAX_FRAMES:
+        chunks += 1
+        if chunks > WEBP_MAX_CHUNKS:
+            return None
         size = number(pos + 4, 4)
         if data[pos:pos + 4] == b"ANMF":
             if size < 16 or pos + 24 > end:

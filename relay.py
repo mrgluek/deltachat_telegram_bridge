@@ -14,15 +14,20 @@ circular import bot.py's own re-export of this module creates (see the
 comment on run_cli() in bot.py).
 """
 import asyncio
+import html
 import os
+import re
 import tempfile
 import time
+import weakref
+
+import httpx
 
 import database
 import sticker_anim
 import imaging
 from deltachat2 import MsgData
-from telegram.error import BadRequest
+from telegram.error import BadRequest, NetworkError
 
 from dc_helpers import FileMsgData
 from security import retry_async, is_text_filtered, _wait_for_global_dc_rate_limit, PRIORITY_GROUP, PRIORITY_CHANNEL, track_dc_outgoing
@@ -52,10 +57,32 @@ DC_MEDIA_VIEWTYPES = ('Image', 'Gif', 'Sticker', 'Video', 'Voice', 'Audio', 'Fil
 
 # Telegram's send_sticker only takes these; other images are converted to WEBP.
 _TG_STICKER_SUFFIXES = ('.webp', '.tgs', '.webm')
-# A static sticker over this is left as it is: Telegram refuses it and it goes as a photo.
-_STICKER_RESIZE_MAX_BYTES = 5 * 1024 * 1024
 # sendAudio takes only these; other audio goes as a document.
 _TG_AUDIO_SUFFIXES = ('.mp3', '.m4a')
+# Static stickers converted at once (in worker threads of the bot; imaging.py bounds each).
+STATIC_STICKER_SLOTS = 2
+# A media message whose file is not there yet holds its chat up for this many times 2 s at most.
+MEDIA_WAIT_POLLS = 5
+_DOWNLOAD_OVER = ('Done', 'Failure', 'Undecipherable')
+# Telegram's limit of a media caption, in UTF-16 units of the text without its HTML.
+TG_CAPTION_MAX = 1024
+# the upload failed before anything was sent: it can be tried again
+_NOT_SENT = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
+
+
+def media_flags(viewtype, file_path) -> tuple:
+    """(is_image, is_video, is_voice) of a Delta Chat message. A sticker goes out as one; its photo or
+    document fallback is chosen by the suffix."""
+    path = (file_path or '').lower()
+    is_voice = viewtype in ('Voice', 'Audio')
+    is_image = viewtype == 'Image' or path.endswith(('.jpg', '.jpeg', '.png', '.gif', '.webp'))
+    is_video = viewtype == 'Video' or (not is_voice and path.endswith(('.mp4', '.mov', '.avi', '.mkv')))
+    return is_image, is_video, is_voice
+
+
+def _caption_fits(formatted: str) -> bool:
+    plain = html.unescape(re.sub(r"<[^<>]*>", "", formatted))
+    return len(plain.encode('utf-16-le', 'surrogatepass')) // 2 <= TG_CAPTION_MAX
 
 
 def _sticker_to_webp(file_path):
@@ -69,7 +96,26 @@ def _sticker_to_webp(file_path):
         return None
 
 
-async def _sticker_file_for_tg(file_path):
+_static_slots = weakref.WeakKeyDictionary()      # event loop -> Semaphore
+
+
+async def _convert_static_sticker(file_path):
+    """_sticker_to_webp, STATIC_STICKER_SLOTS at once; None too if no slot is free within the relay wait."""
+    loop = asyncio.get_running_loop()
+    slots = _static_slots.get(loop)
+    if slots is None:
+        slots = _static_slots[loop] = asyncio.Semaphore(STATIC_STICKER_SLOTS)
+    try:
+        await asyncio.wait_for(slots.acquire(), sticker_anim.RELAY_WAIT)
+    except asyncio.TimeoutError:
+        return None
+    try:
+        return await asyncio.to_thread(_sticker_to_webp, file_path)
+    finally:
+        slots.release()
+
+
+async def _sticker_file_for_tg(file_path, dc_chat_id=None):
     """What to give send_sticker for a Delta Chat sticker: (path, True if the caller deletes it), or
     (None, False) to send it as a photo or document instead."""
     # one that came from Telegram as .tgs or .webm (we converted it, core kept the bytes) goes back as that
@@ -78,20 +124,18 @@ async def _sticker_file_for_tg(file_path):
         return original, False
     suffix = os.path.splitext(file_path)[1].lower()
     if suffix == '.webp':
-        info = await sticker_anim.webp_info(file_path)
-        if info is None:
+        header = await sticker_anim.webp_header(file_path)
+        if header is None:
             return file_path, False      # not readable here: Telegram decides
-        width, height, animated = info[:3]
+        width, height, animated = header
         if animated:                     # a video sticker, or a photo as before
-            return await sticker_anim.video_sticker(file_path), False
-        if width * height > imaging.MAX_IMAGE_PIXELS:
-            return None, False           # Pillow would allocate its canvas on opening: not even that
+            return await sticker_anim.video_sticker(file_path, dc_chat_id), False
         # a static sticker has one side of exactly 512 px and the other at most that
-        if max(width, height) == 512 or os.path.getsize(file_path) > _STICKER_RESIZE_MAX_BYTES:
+        if max(width, height) == 512:
             return file_path, False
     elif suffix in _TG_STICKER_SUFFIXES:
         return file_path, False
-    converted = await asyncio.to_thread(_sticker_to_webp, file_path)
+    converted = await _convert_static_sticker(file_path)
     return converted, bool(converted)
 
 
@@ -99,23 +143,28 @@ class _Refused(Exception):
     """Telegram would not take the file as what it was sent as."""
 
 
+class _Unconfirmed(Exception):
+    """No answer to an upload, which may have arrived: the file must not be sent a second time."""
+
+
 async def _send_file(kind, file_path, **kwargs):
-    """send_<kind> with a file. A refusal (BadRequest) is raised at once, so that the caller's fallback is
-    not held up by retries of something Telegram will refuse again; network errors are retried as before."""
+    """send_<kind> with a file. It is tried again only if the upload never left; a refusal (BadRequest) is
+    raised as _Refused, any other network failure as _Unconfirmed."""
     import bot as _bot_module
     send = getattr(_bot_module.tg_app.bot, f"send_{kind}")
-    attempts = 0
     with open(file_path, 'rb') as f:
-        async def once():
-            nonlocal attempts
-            attempts += 1
+        for attempt in range(3):
+            f.seek(0)
             try:
                 return await send(**{kind: f}, **kwargs)
             except BadRequest as e:
-                if attempts > 1:
-                    raise                # after a network error the upload may have arrived: no second copy
                 raise _Refused(str(e)) from e
-        return await retry_async(once, max_retries=3, delay=2.0, backoff=2.0)
+            except (NetworkError, OSError, asyncio.TimeoutError) as e:
+                if not isinstance(e.__cause__, _NOT_SENT):
+                    raise _Unconfirmed(f"{type(e).__name__}: {e}") from e
+                if attempt == 2:
+                    raise
+                await asyncio.sleep(2.0 * 2 ** attempt)
 
 
 async def _send_sticker_to_tg(tg_chat_id, dc_chat_id, msg_id, file_path, formatted_msg, tg_reply_id):
@@ -126,10 +175,12 @@ async def _send_sticker_to_tg(tg_chat_id, dc_chat_id, msg_id, file_path, formatt
     import bot as _bot_module
     sticker_path, temporary = None, False
     try:
-        sticker_path, temporary = await _sticker_file_for_tg(file_path)
+        sticker_path, temporary = await _sticker_file_for_tg(file_path, dc_chat_id)
         if not sticker_path:
             return None
         sticker_msg = await _send_file("sticker", sticker_path, chat_id=tg_chat_id, reply_to_message_id=tg_reply_id)
+    except _Unconfirmed:
+        raise                            # it may be there: no photo after it
     except Exception as e:
         logger.warning(f"Could not send DC msg {msg_id} as a sticker to TG chat {_bot_module._get_tg_chat_desc(tg_chat_id)}: {e}. Sending as photo instead.")
         return None
@@ -186,25 +237,39 @@ async def _relay_to_tg(tg_chat_id, dc_chat_id, msg_id, file_path, formatted_msg,
         # If the message should have a file but hasn't downloaded yet, wait up to 60s
         is_media = is_image or is_video or is_voice or viewtype in DC_MEDIA_VIEWTYPES
         if is_media and not file_path:
-            for _ in range(30):
-                await asyncio.sleep(2)
+            # the chat waits behind this message: not for long, and not for a download that is over
+            for poll in range(MEDIA_WAIT_POLLS + 1):
+                if poll:
+                    await asyncio.sleep(2)
                 try:
                     updated_msg = await asyncio.to_thread(_bot_module.dc_bot_instance.rpc.get_message, _bot_module.dc_accid, msg_id)
                     file_path = getattr(updated_msg, 'file', None) or None
                     file_name = file_name or getattr(updated_msg, 'file_name', None) or None
-                    if file_path and os.path.exists(file_path):
+                    if (file_path and os.path.exists(file_path)) or getattr(updated_msg, 'download_state', None) in _DOWNLOAD_OVER:
                         break
                 except Exception:
                     pass
-            if not file_path:
-                logger.warning(f"Timeout waiting for media to download for DC msg {msg_id} (chat {dc_chat_id})")
-                formatted_msg += "\n\n*[Failed to relay media: timeout waiting for DC download]*"
+            if file_path and os.path.exists(file_path):
+                is_image, is_video, is_voice = media_flags(viewtype, file_path)      # only now is the name known
+            else:
+                logger.warning(f"No file for the media of DC msg {msg_id} (chat {dc_chat_id})")
+                formatted_msg += "\n\n*[Failed to relay media: the attachment did not arrive]*"
 
+        sticker_sent = False
         if viewtype == 'Sticker' and file_path and os.path.exists(file_path):
-            tg_msg = await _send_sticker_to_tg(tg_chat_id, dc_chat_id, msg_id, file_path, formatted_msg, tg_reply_id)
+            try:
+                tg_msg = await _send_sticker_to_tg(tg_chat_id, dc_chat_id, msg_id, file_path, formatted_msg, tg_reply_id)
+                sticker_sent = tg_msg is not None
+            except _Unconfirmed as e:
+                logger.warning(f"No answer to the sticker of DC msg {msg_id} ({e}); not sending it again, only the text")
+                tg_msg = await retry_async(
+                    _bot_module.tg_app.bot.send_message,
+                    max_retries=3, delay=2.0, backoff=2.0,
+                    chat_id=tg_chat_id, text=formatted_msg, parse_mode='HTML', reply_to_message_id=tg_reply_id
+                )
 
         if tg_msg:
-            pass  # already sent as a sticker
+            pass  # done above
         elif file_path and os.path.exists(file_path):
             # DC stores blobs under hashed names; the original one is in file_name.
             filename = file_name or os.path.basename(file_path)
@@ -218,8 +283,10 @@ async def _relay_to_tg(tg_chat_id, dc_chat_id, msg_id, file_path, formatted_msg,
                 kind = "voice"
             else:
                 kind = "document"
-            kwargs = {'chat_id': tg_chat_id, 'caption': formatted_msg, 'parse_mode': 'HTML', 'reply_to_message_id': tg_reply_id,
-                      'filename': filename}
+            kwargs = {'chat_id': tg_chat_id, 'reply_to_message_id': tg_reply_id, 'filename': filename}
+            fits = _caption_fits(formatted_msg)
+            if fits:
+                kwargs.update(caption=formatted_msg, parse_mode='HTML')
             try:
                 try:
                     tg_msg = await _send_file(kind, file_path, **kwargs)
@@ -228,6 +295,14 @@ async def _relay_to_tg(tg_chat_id, dc_chat_id, msg_id, file_path, formatted_msg,
                         raise
                     logger.warning(f"Telegram refused DC msg {msg_id} as {kind} ({e}); sending it as a document")
                     tg_msg = await _send_file("document", file_path, **kwargs)
+                if not fits:
+                    # too long for a caption: the file goes without one, the text follows as a reply to it
+                    database.save_message_map(msg_id, dc_chat_id, tg_msg.message_id, tg_chat_id, from_dc=True)
+                    tg_msg = await retry_async(
+                        _bot_module.tg_app.bot.send_message,
+                        max_retries=3, delay=2.0, backoff=2.0,
+                        chat_id=tg_chat_id, text=formatted_msg, parse_mode='HTML', reply_to_message_id=tg_msg.message_id
+                    )
             except Exception as e:
                 logger.error(f"Error uploading media '{filename}' for DC msg {msg_id} to TG chat {_bot_module._get_tg_chat_desc(tg_chat_id)}: {e}. Retrying text fallback...")
                 tg_msg = await retry_async(
@@ -243,7 +318,8 @@ async def _relay_to_tg(tg_chat_id, dc_chat_id, msg_id, file_path, formatted_msg,
             )
             
         if tg_msg:
-            database.save_message_map(msg_id, dc_chat_id, tg_msg.message_id, tg_chat_id, from_dc=True)
+            if not sticker_sent:         # _send_sticker_to_tg has mapped its two messages
+                database.save_message_map(msg_id, dc_chat_id, tg_msg.message_id, tg_chat_id, from_dc=True)
             logger.info(f"Relayed DC msg {msg_id} (DC chat {dc_chat_id}) to TG chat {_bot_module._get_tg_chat_desc(tg_chat_id)} (TG msg {tg_msg.message_id})")
     except Exception as e:
         logger.error(f"Failed to relay DC msg {msg_id} (DC chat {dc_chat_id}) to TG chat {_bot_module._get_tg_chat_desc(tg_chat_id)} after 3 retries: {e}")

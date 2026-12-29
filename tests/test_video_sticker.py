@@ -182,8 +182,9 @@ class TestRelayedAnimatedWebp(AnimBase):
     def setUp(self):
         super().setUp()
         self.data = moving(64, 64, 4)
-        anim._slow_chats.clear()
-        self.addCleanup(anim._slow_chats.clear)
+        for state in (anim._slow_chats, anim._dc_starts):
+            state.clear()
+            self.addCleanup(state.clear)
 
     def telegram(self):
         tg, self.sent = MagicMock(), []
@@ -283,11 +284,9 @@ class TestRelayedAnimatedWebp(AnimBase):
             started = time.monotonic()
             self.relay(tg, *[(-100, self.source(data, f"{n}.webp")) for n, data in enumerate(different)])   # one chat
             took = time.monotonic() - started
-        self.assertLessEqual(fake.calls, anim.MAX_RELAY_WAITING + 1)      # the rest are not queued at all
-        self.assertLessEqual(fake.peak, anim.CONVERT_PARALLEL)
+        self.assertLessEqual(fake.calls, 1)                              # the rest are not queued at all
         self.assertEqual(len(self.sent), 30)                              # no message is lost
-        # somebody waits behind every message but the last, so none waits; what is left is the converter's queue
-        self.assertLess(took, 0.2 * (anim.MAX_RELAY_WAITING + 1) / anim.CONVERT_PARALLEL + 1.5)
+        self.assertLess(took, 2.0)                                        # somebody waits behind them: none waits
 
     def test_the_event_loop_keeps_running(self):
         async def go():
