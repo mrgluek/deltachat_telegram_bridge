@@ -9,6 +9,8 @@ from datetime import datetime, timezone
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, MagicMock, patch
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
 for dependency in ("deltachat2", "deltabot_cli"):
     try:
         __import__(dependency)
@@ -17,6 +19,8 @@ for dependency in ("deltachat2", "deltabot_cli"):
 
 from telegram.error import BadRequest, Forbidden, TimedOut
 from telethon.tl import types as tl
+
+from dc_snapshot import snapshot
 
 import bot
 import caching
@@ -335,8 +339,7 @@ class TestRateShare(DbTest):
         rpc_bot.rpc.get_contact.return_value = NS(is_bot=False)
         self.patched(dc_events, "filtered_sender_fp", return_value=None)
         for msg_id in range(100):
-            msg = NS(id=msg_id, chat_id=10, from_id=12, text="hi", file=None, is_info=False, is_bot=False,
-                     download_state="Done")
+            msg = snapshot(id=msg_id, chat_id=10, text="hi")
             dc_events._handle_dc_message(rpc_bot, 1, NS(msg=msg, command="", payload=""))
         self.assertEqual(relayed.call_count, security.SENDER_RATE_MAX)
         self.assertEqual([c.args[3] for c in react.call_args_list], ["⛔"])
@@ -428,8 +431,7 @@ class TestEditAndReactionPace(DbTest):
         self.edit = self.patched(bot, "async_edit_in_tg", new_callable=AsyncMock)
         self.timers = self.patched(dc_events._timeouts, "schedule")
         self.run_scheduled_now()
-        self.message = NS(id=100, chat_id=10, from_id=12, text="one", is_edited=True, override_sender_name=None,
-                          quote=None, file=None, view_type="Text", viewtype="Text", download_state="Done")
+        self.message = snapshot(id=100, chat_id=10, text="one", is_edited=True)
         self.bot = MagicMock()
         self.bot.rpc.get_message.return_value = self.message
         self.bot.rpc.get_contact.return_value = NS(display_name="Ann", address="ann@example.org")
@@ -437,7 +439,7 @@ class TestEditAndReactionPace(DbTest):
         database.save_message_map(100, 10, 200, -1001, from_dc=True)
 
     def edit_to(self, text):
-        self.message.text = text
+        self.message["text"] = text
         dc_events.handle_dc_message_changed(self.bot, 1, NS(msg_id=100, chat_id=10))
 
     def run_timer(self):
@@ -505,8 +507,7 @@ class TestSenderName(unittest.TestCase):
     def test_the_relay_uses_the_label(self):
         rpc_bot = MagicMock()
         rpc_bot.rpc.get_contact.return_value = NS(display_name="Real", address="r@example.org")
-        msg = NS(id=1, chat_id=10, from_id=12, text="hi", override_sender_name="Ann\nAdmin", file=None,
-                 viewtype="Text", quote=None)
+        msg = snapshot(id=1, chat_id=10, text="hi", override_sender_name="Ann\nAdmin")
         with patch.object(bot, "main_loop", MagicMock()), \
                 patch.object(dc_events, "async_relay_to_tg", MagicMock()) as send, \
                 patch.object(asyncio, "run_coroutine_threadsafe"):

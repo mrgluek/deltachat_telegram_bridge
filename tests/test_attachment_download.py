@@ -7,17 +7,21 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import bot
 import database
 import dc_events
+
+from dc_snapshot import snapshot
 
 TEST_DB = "test_attachment_download.db"
 BRIDGED, OTHER, TG = 42, 43, -1001
 
 
 def _msg(msg_id=7, chat_id=BRIDGED, state="Done", text="look at this", file=None):
-    return SimpleNamespace(id=msg_id, chat_id=chat_id, from_id=12, text=text, file=file, download_state=state,
-                           viewtype=None, override_sender_name=None, quote=None, is_info=False, is_bot=False)
+    # what the core says about a large attachment: its type is known before the file is there
+    view_type = "Image" if file and file.endswith(".jpg") else "Video"
+    return snapshot(id=msg_id, chat_id=chat_id, text=text, file=file, download_state=state, view_type=view_type)
 
 
 class _Base(unittest.TestCase):

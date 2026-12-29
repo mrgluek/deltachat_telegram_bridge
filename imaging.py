@@ -2,12 +2,15 @@
 decoding or conversion, and plain synchronous helpers that callers run with asyncio.to_thread
 (decoding, resizing and encoding must not run on the asyncio event loop).
 
-Pure leaf module (Pillow only).
+Leaf module (Pillow, and the WebP header reader of sticker_worker, which is standard library only).
 """
+import io
 import os
 import tempfile
 
 from PIL import Image
+
+import sticker_worker
 
 # Set once at import, not inside whichever function happens to run first. Pillow's default allows
 # about 178 megapixels, which is far too much to decode and convert in a 2 GB container.
@@ -48,20 +51,47 @@ def convert_image_sync(source, output_path: str, max_dim: int, fmt: str, quality
             img.save(output_path, format="JPEG", quality=quality, optimize=True)
 
 
+# A sticker sent in Delta Chat is untrusted and converted inside the bot: what may be decoded for that.
+STICKER_MAX_BYTES = 2 * 1024 * 1024
+STICKER_MAX_SIDE = 2048
+STICKER_MAX_RATIO = 10                   # a resampling filter grows with the side it shrinks: no 25,000,000 x 1
+STICKER_FORMATS = ("PNG", "JPEG", "WEBP", "GIF")
+
+
+def check_sticker_size(width: int, height: int) -> None:
+    sides = 0 < width <= STICKER_MAX_SIDE and 0 < height <= STICKER_MAX_SIDE
+    if not sides or max(width, height) > STICKER_MAX_RATIO * min(width, height):
+        raise ImageTooLarge(f"sticker is {width}x{height}: at most {STICKER_MAX_SIDE} px a side and {STICKER_MAX_RATIO}:1")
+
+
 def sticker_to_webp_sync(file_path: str):
-    """Convert a PNG/JPG sticker to a WEBP that fits 512x512; returns the temp file path.
-    Raises ImageTooLarge for an oversized image, other errors as Pillow raises them."""
+    """Convert a sticker picture to a WEBP whose longer side is exactly 512 px (what Telegram asks of a static
+    sticker), the other in proportion; returns the temp file path. The file size, format and sides are checked
+    before anything is decoded: raises ImageTooLarge, other errors as Pillow raises them."""
+    with open(file_path, "rb") as f:
+        data = f.read(STICKER_MAX_BYTES + 1)
+    if len(data) > STICKER_MAX_BYTES:
+        raise ImageTooLarge(f"sticker file over {STICKER_MAX_BYTES} bytes")
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        # Pillow's WebP reader allocates the canvas when it opens a file: the header is read first
+        info = sticker_worker.webp_info(data[:30])
+        if info is None:
+            raise ImageTooLarge("unreadable WebP header")
+        check_sticker_size(*info[:2])
     tmp_fd, out_path = tempfile.mkstemp(suffix=".webp")
     os.close(tmp_fd)
     try:
         try:
-            img_cm = Image.open(file_path)
+            img_cm = Image.open(io.BytesIO(data), formats=STICKER_FORMATS)
         except Image.DecompressionBombError as e:
             raise ImageTooLarge(str(e)) from e
         with img_cm as img:
-            check_pixels(img)
+            check_sticker_size(*img.size)
             img = img.convert("RGBA")  # keep transparency
-            img.thumbnail((512, 512))
+            scale = 512 / max(img.size)
+            if scale != 1:
+                size = tuple(max(1, round(v * scale)) for v in img.size)
+                img = img.resize(size, Image.Resampling.LANCZOS, reducing_gap=2.0)
             img.save(out_path, format="WEBP")
         return out_path
     except Exception:

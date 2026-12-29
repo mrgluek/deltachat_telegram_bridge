@@ -1,11 +1,12 @@
-"""Turns ONE Telegram sticker into an animated WebP. Runs as its own process, never inside the bot:
+"""Turns ONE sticker into the other side's animated format. Runs as its own process, never inside the bot:
 
     python -I sticker_worker.py KIND INPUT OUTPUT MAX_BYTES
 
 KIND is `tgs` (gzipped Lottie, rendered with rlottie), `webm` (VP9 video sticker with alpha, decoded with the
-ffmpeg binary of imageio-ffmpeg) or `webp` (re-encode an animated WebP of our own to at most MAX_BYTES,
-for a pack that is over its size limit). sticker_anim.py starts it, with a wall-clock timeout and an almost
-empty environment.
+ffmpeg binary of imageio-ffmpeg), `webp` (re-encode an animated WebP of our own to at most MAX_BYTES,
+for a pack that is over its size limit) or `vsticker` (the other direction: an animated WebP sent in Delta
+Chat becomes a Telegram video sticker, VP9 with alpha in .webm; decoded with Pillow, encoded with that
+ffmpeg). sticker_anim.py starts it, with a wall-clock timeout and an almost empty environment.
 
 The input is untrusted and the decoders are large C and C++ libraries, so a flaw in one of them is assumed:
 before anything is read or a decoder is loaded, this process
@@ -73,6 +74,81 @@ SHRINK_RUNGS = (
     (192, 10, 40, 30),
     (160, 8, 40, 20),
 )
+
+
+# animated WebP -> Telegram video sticker (`vsticker`). Telegram: one side exactly 512 px and the other at most
+# 512, at most 3 s and 30 frames/s, VP9 without audio, at most 256 KB.
+WEBP_MAX_INPUT_BYTES = 2 * 1024 * 1024
+WEBP_MAX_SIDE = 1024
+WEBP_MAX_FRAMES = 300
+WEBP_MAX_MS = 10_000
+WEBP_MAX_TOTAL_PIXELS = 100_000_000  # canvas * frames: what decoding costs
+VIDEO_SIDE = 512
+VIDEO_FPS = 30
+VIDEO_SECONDS = 3.0
+VIDEO_MAX_SPEED = 2.0                # longer than 3 s: sped up by this much at most, what is left over is cut
+VIDEO_ATTEMPTS = 4
+WEBP_MAX_CHUNKS = 2 * WEBP_MAX_FRAMES + 16   # frames and a few others: a file of tiny chunks is not walked through
+
+
+def webp_info(data: bytes):
+    """(width, height, animated, frames, milliseconds) of a WebP from its chunk headers, nothing decoded;
+    None if it is not one. A still picture has no frames and no length."""
+    if len(data) < 30 or data[:4] != b"RIFF" or data[8:12] != b"WEBP":
+        return None
+
+    def number(at: int, size: int) -> int:
+        return int.from_bytes(data[at:at + size], "little")
+
+    first = data[12:16]
+    if first == b"VP8 " and data[23:26] == b"\x9d\x01\x2a":
+        return number(26, 2) & 0x3FFF, number(28, 2) & 0x3FFF, False, 0, 0
+    if first == b"VP8L" and data[20] == 0x2F:
+        bits = number(21, 4)
+        return (bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1, False, 0, 0
+    if first != b"VP8X" or number(16, 4) != 10:
+        return None
+    width, height = number(24, 3) + 1, number(27, 3) + 1
+    if not data[20] & 0x02:
+        return width, height, False, 0, 0
+    frames, ms, pos, end, chunks = 0, 0, 12, min(len(data), 8 + number(4, 4)), 0
+    while pos + 8 <= end and frames <= WEBP_MAX_FRAMES:
+        chunks += 1
+        if chunks > WEBP_MAX_CHUNKS:
+            return None
+        size = number(pos + 4, 4)
+        if data[pos:pos + 4] == b"ANMF":
+            if size < 16 or pos + 24 > end:
+                break
+            frames += 1
+            ms += frame_ms(number(pos + 20, 3))
+        pos += 8 + size + (size & 1)
+    return width, height, True, frames, ms
+
+
+def frame_ms(duration: int) -> int:
+    """How long a WebP frame is shown: as browsers do it, 10 ms and less means 100 ms."""
+    return duration if duration > 10 else 100
+
+
+def webp_refusal(size: int, info) -> str:
+    """Why this animated WebP (file size, webp_info) is not converted, "" if it is."""
+    if size > WEBP_MAX_INPUT_BYTES:
+        return f"file over {WEBP_MAX_INPUT_BYTES} bytes"
+    if info is None:
+        return "not a WebP"
+    width, height, animated, frames, ms = info
+    if not animated or frames < 1:
+        return "not an animation"
+    if not (0 < width <= WEBP_MAX_SIDE and 0 < height <= WEBP_MAX_SIDE):
+        return f"{width}x{height}, over {WEBP_MAX_SIDE} px"
+    if frames > WEBP_MAX_FRAMES:
+        return f"over {WEBP_MAX_FRAMES} frames"
+    if ms > WEBP_MAX_MS:
+        return f"longer than {WEBP_MAX_MS // 1000} s"
+    if width * height * frames > WEBP_MAX_TOTAL_PIXELS:
+        return f"{frames} frames of {width}x{height}, too many pixels"
+    return ""
 
 
 class Unfit(Exception):
@@ -424,9 +500,93 @@ def shrink_webp(src: str, max_bytes: int) -> bytes:
         raise
 
 
-def convert(kind: str, src: str, max_bytes: int) -> bytes:
-    if os.path.getsize(src) > MAX_INPUT_BYTES:
+# ---- animated WebP -> video sticker -------------------------------------------------------------------
+def video_size(width: int, height: int) -> tuple:
+    """The longer side exactly VIDEO_SIDE, the other in proportion (even, for the chroma planes)."""
+    scale = VIDEO_SIDE / max(width, height)
+    return tuple(VIDEO_SIDE if v == max(width, height) else max(2, round(v * scale / 2) * 2) for v in (width, height))
+
+
+def video_frames(data: bytes, info) -> list:
+    """The frames of the video sticker as raw RGBA, VIDEO_FPS of them a second, VIDEO_SECONDS at most. An
+    animation longer than that plays up to VIDEO_MAX_SPEED times faster; what still does not fit is cut off.
+    One source frame shown several times is one object, so memory is at most 90 frames of 1 MB."""
+    from PIL import Image
+    width, height, _, count, ms = info
+    size = video_size(width, height)
+    speed = min(max(1.0, ms / (VIDEO_SECONDS * 1000)), VIDEO_MAX_SPEED)
+    wanted = max(1, min(int(VIDEO_SECONDS * VIDEO_FPS), round(ms / speed * VIDEO_FPS / 1000)))
+    Image.MAX_IMAGE_PIXELS = WEBP_MAX_SIDE * WEBP_MAX_SIDE
+    frames, end = [], 0
+    with Image.open(io.BytesIO(data), formats=["WEBP"]) as im:
+        if im.size != (width, height) or getattr(im, "n_frames", 1) > WEBP_MAX_FRAMES:
+            raise ValueError("headers do not match")
+        for i in range(getattr(im, "n_frames", 1)):
+            if len(frames) >= wanted:
+                break
+            im.seek(i)
+            im.load()
+            end += frame_ms(im.info.get("duration", 0) or 0)
+            raw = None
+            while len(frames) < wanted and len(frames) * 1000 * speed / VIDEO_FPS < end:
+                if raw is None:
+                    raw = im.convert("RGBA").resize(size, Image.Resampling.LANCZOS).tobytes()
+                frames.append(raw)
+    if not frames:
+        raise ValueError("no frames")
+    return frames + frames[-1:] * (wanted - len(frames))
+
+
+def vp9_command(exe: str, size: tuple, fps: int, bitrate: int, out: str) -> list:
+    """Encode raw RGBA frames from stdin as VP9 with an alpha plane, no audio."""
+    return [exe, "-hide_banner", "-loglevel", "error", "-y",
+            "-protocol_whitelist", "pipe,file", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", f"{size[0]}x{size[1]}",
+            "-r", str(fps), "-i", "pipe:0",
+            "-an", "-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p", "-auto-alt-ref", "0", "-deadline", "good", "-cpu-used", "5",
+            "-threads", "1", "-filter_threads", "1", "-b:v", str(bitrate), "-crf", "30", "-f", "webm", out]
+
+
+def convert_vsticker(src: str, max_bytes: int, work_dir: str) -> bytes:
+    import imageio_ffmpeg
+    with open(src, "rb") as f:
+        data = f.read(WEBP_MAX_INPUT_BYTES + 1)
+    info = webp_info(data)
+    refusal = webp_refusal(len(data), info)
+    if refusal:
+        raise ValueError(refusal)
+    frames = video_frames(data, info)
+    size = video_size(info[0], info[1])
+    exe, out = imageio_ffmpeg.get_ffmpeg_exe(), os.path.join(work_dir, "video.webm")
+    bitrate, step = int(max_bytes * 8 * VIDEO_FPS / len(frames) * 0.85), 1
+    for attempt in range(VIDEO_ATTEMPTS):
+        # no kill, as for decoding: the parent's timeout ends the process group
+        with subprocess.Popen(vp9_command(exe, size, VIDEO_FPS // step, bitrate, out),
+                              stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as proc:
+            try:
+                for frame in frames[::step]:
+                    proc.stdin.write(frame)
+                proc.stdin.close()
+            except BrokenPipeError:
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+        if proc.returncode:
+            raise ValueError(f"ffmpeg exit {proc.returncode}")
+        with open(out, "rb") as f:
+            blob = f.read()
+        if blob and len(blob) <= max_bytes:
+            return blob
+        bitrate = max(10_000, int(bitrate * max_bytes / max(1, len(blob)) * 0.8))
+        step = 1 if attempt == 0 else 2 if attempt == 1 else 3
+    raise Unfit()
+
+
+def convert(kind: str, src: str, max_bytes: int, work_dir: str) -> bytes:
+    if os.path.getsize(src) > (WEBP_MAX_INPUT_BYTES if kind == "vsticker" else MAX_INPUT_BYTES):
         raise ValueError("input too large")
+    if kind == "vsticker":
+        return convert_vsticker(src, max_bytes, work_dir)
     if kind == "tgs":
         with open(src, "rb") as f:
             return convert_tgs(f.read(MAX_INPUT_BYTES), max_bytes)
@@ -441,8 +601,9 @@ def main(argv: list) -> int:
     limit_resources()
     try:
         kind, src, dst, max_bytes = argv[0], argv[1], argv[2], int(argv[3])
-        confine(os.path.dirname(os.path.abspath(dst)))
-        blob = convert(kind, src, max_bytes)
+        work_dir = os.path.dirname(os.path.abspath(dst))
+        confine(work_dir)
+        blob = convert(kind, src, max_bytes, work_dir)
         with open(dst, "wb") as f:
             f.write(blob)
     except Unfit:

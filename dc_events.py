@@ -47,7 +47,7 @@ from caching import _get_content_hash
 from media import _extract_telethon_rich_message, _with_rich_post_inputs
 from dc_helpers import async_update_channels_dc, _get_tg_chat_desc, _dc_reply_with_stats, _parse_chat_info_is_private, reply_context, is_privileged_sender, cached_privilege
 from security import allow_command_reply, _rate_limit_exceeded, allow_command as security_allow_command, owner_notice_allowed, filtered_sender_fp, _wait_for_global_dc_rate_limit, _is_rate_limited, DC_FALLBACK_PATTERN, _consume_bot_initiated_delete, _is_deletion_rate_limited, DELETE_SYNC_MAX, DELETE_SYNC_WINDOW, rate_notice_due, sync_delay, sync_room_in, sync_held, hold_sync, release_sync
-from relay import async_relay_to_tg, _delete_tg_message
+from relay import async_relay_to_tg, _delete_tg_message, DC_MEDIA_VIEWTYPES, media_flags
 
 logger = logging.getLogger("tg_dc_bridge")
 
@@ -1163,8 +1163,11 @@ def relay_dc_message_to_tg(bot, accid, msg, tg_chats, note: str = None):
         return
 
     file_path = getattr(msg, 'file', None) or None
-    viewtype = getattr(msg, 'viewtype', None) or ''
-    is_media = viewtype in ('Image', 'Gif', 'Sticker', 'Video', 'Voice', 'Audio', 'Document', 'File')
+    # the message snapshot names the type `view_type`; `viewtype` is only the MsgData input field
+    viewtype = getattr(msg, 'view_type', None) or ''
+    if note and not file_path:
+        viewtype = ''      # the download has failed already (the note says so): nothing to wait for
+    is_media = viewtype in DC_MEDIA_VIEWTYPES
 
     # Skip messages with neither text nor file
     if not text and not file_path and not is_media:
@@ -1184,13 +1187,7 @@ def relay_dc_message_to_tg(bot, accid, msg, tg_chats, note: str = None):
             reply_quote = f"<i>↩ {html.escape(short_quote)}</i>\n"
 
     # Determine if this is a media message
-    is_image = viewtype in ('Image', 'Gif', 'Sticker') or (
-        file_path and file_path.lower().endswith(('.jpg', '.jpeg', '.png', '.gif', '.webp'))
-    )
-    is_video = viewtype == 'Video' or (
-        file_path and file_path.lower().endswith(('.mp4', '.mov', '.avi', '.mkv'))
-    )
-    is_voice = viewtype in ('Voice', 'Audio')
+    is_image, is_video, is_voice = media_flags(viewtype, file_path)
 
     # Send to all mapped Telegram chats
     for tg_chat_id in tg_chats:
@@ -1521,8 +1518,7 @@ def handle_dc_message_changed(bot, accid, event):
         formatted_msg = _truncate(formatted_msg, _bot_module.TG_MAX_MSG_LEN)
 
         file_path = getattr(msg, 'file', None) or None
-        viewtype = getattr(msg, 'viewtype', None) or ''
-        is_media = viewtype in ('Image', 'Gif', 'Sticker', 'Video', 'Voice', 'Audio', 'Document', 'File') or file_path is not None
+        is_media = (getattr(msg, 'view_type', None) or '') in DC_MEDIA_VIEWTYPES or file_path is not None
 
         # Update database with new hash first to prevent duplicate edit events
         database.save_message_map(msg_id, dc_chat_id, tg_msg_id, tg_chat_id, content_hash=new_hash)

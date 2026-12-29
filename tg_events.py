@@ -1013,12 +1013,8 @@ async def handle_tg_edited_message(update: Update, context: ContextTypes.DEFAULT
             if old_dc_msg_id:
                 try:
                     old_msg = await asyncio.to_thread(_bot_module.dc_bot_instance.rpc.get_message, _bot_module.dc_accid, old_dc_msg_id)
-                    old_text = old_msg.get('text') if isinstance(old_msg, dict) else getattr(old_msg, 'text', '')
-                    is_info = old_msg.get('isInfo') if isinstance(old_msg, dict) else getattr(old_msg, 'isInfo', False)
-                    has_html = old_msg.get('hasHtml') if isinstance(old_msg, dict) else getattr(old_msg, 'hasHtml', False)
-                    view_type = old_msg.get('viewType') if isinstance(old_msg, dict) else getattr(old_msg, 'viewType', None)
-                    
-                    if old_text and not is_info and not has_html and view_type != 'Call':
+                    # a snapshot is a dict with snake_case keys (core's `viewType` is `view_type`)
+                    if old_msg.get('text') and not old_msg.get('is_info') and not old_msg.get('has_html') and old_msg.get('view_type') != 'Call':
                         await asyncio.to_thread(_bot_module.dc_bot_instance.rpc.send_edit_request, _bot_module.dc_accid, old_dc_msg_id, clean_msg)
                         database.save_message_map(old_dc_msg_id, dc_chat_id, msg.message_id, tg_chat_id, content_hash=new_hash)
                         edit_success = True

@@ -6,6 +6,9 @@ import time
 import asyncio
 from unittest.mock import MagicMock, AsyncMock, patch
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from dc_snapshot import snapshot
+
 # Setup test database path for isolated testing
 TEST_DB = "test_bridge.db"
 os.environ["DB_PATH"] = TEST_DB
@@ -1085,13 +1088,7 @@ class TestTelegramBridge(unittest.TestCase):
         mock_ub = MagicMock()
         mock_ub.is_connected.return_value = True
         mock_dc_bot = MagicMock()
-        mock_dc_bot.rpc.get_message.return_value = {
-            "id": 777,
-            "text": "Старый пост",
-            "isInfo": False,
-            "hasHtml": False,
-            "viewType": "Text"
-        }
+        mock_dc_bot.rpc.get_message.return_value = snapshot(id=777, text="Старый пост")
 
         orig_ub = bot.userbot_client
         orig_dc = bot.dc_bot_instance
